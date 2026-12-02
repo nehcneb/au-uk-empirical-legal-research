@@ -1458,7 +1458,7 @@ class us_search_tool:
         if (len(opinion_text) == 0) and ('local_path' in opinion_json.keys()):
             if '.pdf' in str(opinion_json['local_path']).lower():
                 pdf_url = 'https://storage.courtlistener.com/' + opinion_json['local_path']
-                opinion_text = pdf_judgment(url_or_path = pdf_url, url_given = True, headers = self.headers)
+                opinion_text = pdf_judgment(url_or_path = pdf_url, url_given = True, headers = headers)
 
         #st.write(opinion_json.keys())
         
@@ -1535,7 +1535,7 @@ class us_search_tool:
                 
                 pdf_url = 'https://storage.courtlistener.com/' + recap_document['filepath_local']
                 
-                recap_document['file_content'] = pdf_judgment(url_or_path = pdf_url, url_given = True, headers = self.headers)
+                recap_document['file_content'] = pdf_judgment(url_or_path = pdf_url, url_given = True, headers = headers)
         
         return recap_document
 
