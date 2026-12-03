@@ -45,7 +45,6 @@ import traceback
 from html import escape
 
 #OpenAI
-import openai
 #import tiktoken
 
 #aws
@@ -128,474 +127,312 @@ st.markdown("""*LawtoData* is an [open-source](https://github.com/nehcneb/au-uk-
 
 
 # %% [markdown]
-# # Get all_df_masters and all df_individuals
+# # S3 coordination and batch processing helpers
 
 # %%
-st.subheader("Load records")
-
-# %%
-#Initiate aws_s3, and get all_df_masters
 s3_resource = get_aws_s3()
 
-all_df_masters_current = aws_df_get(s3_resource, 'all_df_masters.csv')
+#Shared CSV and worker coordination. No global OpenAI API key is modified.
+from uuid import uuid4
+from datetime import timezone
+from time import sleep
+from random import uniform
+from contextlib import contextmanager
+from functions.gpt_functions import (
+    api_key_from_master, get_openai_client, use_openai_api_key,
+    default_temperature, default_reasoning_effort, gpt_answer_column,
+)
+
+BUCKET = 'lawtodata'
+MASTER_KEY = 'all_df_masters.csv'
+LOCK_KEY = 'batch_get_worker.lock'
+PENDING_STATUSES = {'validating', 'in_progress', 'finalizing', 'cancelling'}
+TERMINAL_STATUSES = {'completed', 'failed', 'expired', 'cancelled'}
+COST_COL = 'GPT cost estimate (USD excl GST)'
 
 
-# %%
-#Convert judgment number col to int
-
-for col in all_df_masters_current.columns:
-    if 'Maximum number' in col:
-        all_df_masters_current[col] = all_df_masters_current[col].apply(str_to_int)
-
-#Work on new copy of all_df_masters, which enables comparison with current version on aws
-all_df_masters = all_df_masters_current.copy(deep = True)
-
-#Alternative download file example
-#NOT IN USE
-#s3 = boto3.client('s3',region_name=st.secrets["aws"]["AWS_DEFAULT_REGION"], aws_access_key_id=st.secrets["aws"]["AWS_ACCESS_KEY_ID"], aws_secret_access_key=st.secrets["aws"]["AWS_SECRET_ACCESS_KEY"])
-#s3.download_file('BUCKET_NAME', 'OBJECT_NAME', 'FILE_NAME')
-#see https://boto3.amazonaws.com/v1/documentation/api/latest/guide/s3-example-download-file.html
-#'OBJECT_NAME' = 'FILE_NAME'
-#eg s3.download_file('lawtodata', 'myfile.csv', 'myfile.csv')
-
-# %%
-#Obtain google spreadsheet for all df_masters      
-#conn_all_df_masters = st.connection("gsheets_all_df_masters", type=GSheetsConnection, ttl=0)
-#all_df_masters = conn_all_df_masters.read()
-#all_df_masters = all_df_masters.fillna('')
-#all_df_masters = all_df_masters[all_df_masters["submission_time"]!='']
-
-# %%
-#Tidy up all_df_masters
-
-boolean_columns = ["Metadata inclusion", 'Use GPT', 'Use own account', 'Use flagship version of GPT']
-
-for column in boolean_columns:
-    if column in all_df_masters.columns:
-        all_df_masters[column] = all_df_masters[column].replace({'True': 1, 'False':0, 'TRUE': 1, 'FALSE': 0})
-
-#all_df_masters.reset_index(drop=True)
-
-# %% [markdown]
-# # Get df_individuals and submit to GPT
-
-# %%
-st.subheader("Scrape judgments and submit as batches to GPT")
-
-# %%
-#requests counter
-
-batch_request_total = 0
-
-for index in all_df_masters.index:
-
-    current_status = str(all_df_masters.loc[index, 'status'])
-
-    if current_status == 'to_process':
-        batch_request_total += 1
-
-if batch_request_total == 0:
-    st.warning('No requests need to be submitted.')
-    print('No requests need to be submitted.')
+def s3_conflict(error):
+    return (error.response.get('ResponseMetadata', {}).get('HTTPStatusCode') in (409, 412)
+            or error.response.get('Error', {}).get('Code') in ('ConditionalRequestConflict', 'PreconditionFailed'))
 
 
-# %%
-#Generate batch input, submit to GPT and keep record online
+def s3_missing(error):
+    return error.response.get('Error', {}).get('Code') in ('NoSuchKey', '404', 'NotFound')
 
-#all_df_masters = all_df_masters[all_df_masters["status"]=='to_process']
 
-batch_request_counter = 0
+def read_object(key):
+    response = s3_resource.Object(BUCKET, key).get()
+    body = response['Body']
+    try:
+        return body.read(), response['ETag']
+    finally:
+        body.close()
 
-gpt_batch_input_list = []
 
-for index in all_df_masters.index:
+def read_csv(key):
+    raw, etag = read_object(key)
+    return pd.read_csv(BytesIO(raw), index_col=0, dtype=str, keep_default_na=False), etag
 
-    current_status = str(all_df_masters.loc[index, 'status'])
 
-    if current_status == 'to_process':
+def write_individual(batch_id, df, output_file_id=None):
+    #Write final-result metadata atomically with the CSV, so a retry after
+    #saving but before updating the master does not process the answers again.
+    kwargs = {} if output_file_id is None else {'Metadata': {'gpt-output-file-id': output_file_id}}
+    s3_resource.Object(BUCKET, f'{batch_id}.csv').put(Body=df.to_csv().encode('utf-8'), **kwargs)
 
+
+def read_individual_for_processing(batch_id, output_file_id):
+    response = s3_resource.Object(BUCKET, f'{batch_id}.csv').get()
+    body = response['Body']
+    try:
+        if response.get('Metadata', {}).get('gpt-output-file-id') == output_file_id:
+            #A prior execution successfully saved the result for this output.
+            return None
+        return pd.read_csv(BytesIO(body.read()), index_col=0, dtype=str, keep_default_na=False)
+    finally:
+        body.close()
+
+
+def aws_df_update_atomic(change, max_attempts=8):
+    #Reapply ONLY the requested changes to the latest CSV on each conflict.
+    obj = s3_resource.Object(BUCKET, MASTER_KEY)
+    for attempt in range(max_attempts):
+        latest, etag = read_csv(MASTER_KEY)
+        if not change(latest):
+            return latest
         try:
-            
-            #Use user's own api key if entered
-            if bool(all_df_masters.loc[index, 'Use own account']) == True:
-    
-                if len(str(all_df_masters.loc[index, 'Your GPT API key'])) > 40:
-
-                     API_key = all_df_masters.loc[index, 'Your GPT API key']
-        
-            openai.api_key = API_key
-            
-            df_dict = all_df_masters.loc[index].to_dict()
-        
-            df_master = pd.DataFrame.from_dict([df_dict], orient='columns')
-        
-            jurisdiction_page = df_master.loc[0, 'jurisdiction_page']
-        
-            gpt_batch_input = gpt_batch_input_submit(jurisdiction_page, df_master)
-    
-            gpt_batch_input_list.append(gpt_batch_input)
-            
-            #Get batch record
-            batch_record = gpt_batch_input['batch_record']
-            
-            batch_dict = batch_record.to_dict()
-            batch_id = batch_dict['id']
-            input_file_id = batch_dict['input_file_id']
-            status = batch_dict['status']
-    
-            #Update df_masters
-            all_df_masters.loc[index, 'batch_id'] = batch_id
-            all_df_masters.loc[index, 'input_file_id'] = input_file_id
-            all_df_masters.loc[index, 'status'] = status
-    
-            #Update counter
-            batch_request_counter += 1
-
-            print(f'{batch_id} submitted to GPT. Done {batch_request_counter}/{batch_request_total}.')
-            st.success(f'{batch_id} submitted to GPT. Done {batch_request_counter}/{batch_request_total}.')
-
-        except Exception as e:
-
-            status = 'error'
-            all_df_masters.loc[index, 'status'] = status
-            
-            print(traceback.format_exc())
-            print(f'{index} error: {e}')
-            st.write(f'{index} error: {e}')
-
-    #Keep batching record on AWS
-    #aws_df_put(s3_resource, all_df_masters, 'all_df_masters.csv')
-    #Upload all_df_masters to aws
-    #csv_buffer = StringIO()
-    #all_df_masters.to_csv(csv_buffer)
-    #s3_resource.Object('lawtodata', 'all_df_masters.csv').put(Body=csv_buffer.getvalue())
-
-    #Keep batch record on google sheet
-    #conn_all_df_masters.update(worksheet="Sheet1", data=all_df_masters)
+            obj.put(Body=latest.to_csv().encode('utf-8'), IfMatch=etag)
+            return latest
+        except ClientError as error:
+            if not s3_conflict(error) or attempt == max_attempts - 1:
+                raise
+            sleep(min(0.1 * 2**attempt, 2) + uniform(0, 0.1))
 
 
-# %% [markdown]
-# # Upload each submitted df_individual
-
-# %%
-st.subheader("Save scaped judgment data")
-
-# %%
-if len(gpt_batch_input_list) == 0:
-    
-    st.warning('No judgment data have been scraped.')
-    print('No judgment data have been scraped.')
-
-
-# %%
-#Obtain all_df_individuals from google sheets
-#conn_all_df_individuals = st.connection("gsheets_record_all_df_individuals", type=GSheetsConnection, ttl=0)
-
-# %%
-#Obtain all_df_individuals from aws
-#Based on https://stackoverflow.com/questions/38154040/save-dataframe-to-csv-directly-to-s3-python
-
-save_counter = 0
-
-for gpt_batch_input in gpt_batch_input_list:
-
-    #Get batch record
-    batch_record = gpt_batch_input['batch_record']
-    
-    batch_dict = batch_record.to_dict()
-    batch_id = batch_dict['id']
-    #Sheet will be named by batch id
-    
-    df_individual = gpt_batch_input['df_individual']
-
-    #Upload df_individual onto AWS
-    aws_df_put(s3_resource, df_individual, f'{batch_id}.csv')
-    #csv_buffer = StringIO()
-    #df_individual.to_csv(csv_buffer)
-    #s3_resource.Object('lawtodata', f'{batch_id}.csv').put(Body=csv_buffer.getvalue())
-
-    save_counter += 1
-
-    #Keep all_df_individuals on google sheets
-    #conn_all_df_individuals.create(worksheet=batch_id, data=df_individual)
-
-    print(f"{batch_id} saved online. Done {save_counter}/{len(gpt_batch_input_list)}.")
-    st.success(f"{batch_id} saved online. Done {save_counter}/{len(gpt_batch_input_list)}.")
-
-#Alternative Uploading file example
-#NOT IN USE
-#s3 = boto3.client('s3')
-#with open("FILE_NAME", "rb") as f:
-    #s3.upload_fileobj(f, "BUCKET_NAME", "OBJECT_NAME")
+def ensure_submission_ids(df):
+    changed = False
+    if 'submission_id' not in df.columns:
+        df['submission_id'] = ''
+        changed = True
+    if 'sent_to_user' not in df.columns:
+        df['sent_to_user'] = ''
+        changed = True
+    existing = df['submission_id'].ne('')
+    if df.loc[existing, 'submission_id'].duplicated().any():
+        raise ValueError('Duplicate submission_id in master CSV; manual review required.')
+    for index in df.index[df['submission_id'].eq('')]:
+        df.at[index, 'submission_id'] = str(uuid4())
+        changed = True
+    return changed
 
 
-# %% [markdown]
-# # Retrive output from GPT
-
-# %%
-st.subheader("Retrive GPT output")
-
-# %%
-#Get max number of batches to retrieve
-
-max_retrieve_counter = 0
-
-for index in all_df_masters.index:
-
-    current_status = all_df_masters.loc[index, "status"]
-
-    if current_status in ['validating', 'in_progress']:
-
-        max_retrieve_counter += 1
-
-if max_retrieve_counter == 0:
-    st.warning('No batches are pending retrival.')
-    print('No batches are pending retrival.')
+def update_submission(submission_id, **fields):
+    def change(df):
+        matches = df.index[df['submission_id'].eq(submission_id)]
+        if len(matches) != 1:
+            raise RuntimeError('Submission missing or duplicated; refusing to update another row.')
+        index = matches[0]
+        for col, value in fields.items():
+            if col not in df.columns:
+                df[col] = ''
+            df.at[index, col] = '' if value is None else str(value)
+        return True
+    return aws_df_update_atomic(change)
 
 
-# %%
-df_batch_id_response_list = []
+@contextmanager
+def worker_lock():
+    #One worker at a time across hosts. A crashed worker leaves a lock for
+    #manual review; never automatically steal it while another worker may run.
+    obj = s3_resource.Object(BUCKET, LOCK_KEY)
+    owner = str(uuid4())
+    body = json.dumps({'owner': owner, 'started_at': datetime.now(timezone.utc).isoformat()}).encode()
+    try:
+        raw, etag = read_object(LOCK_KEY)
+    except ClientError as error:
+        if not s3_missing(error):
+            raise
+        condition = {'IfNoneMatch': '*'}
+    else:
+        if json.loads(raw).get('owner'):
+            yield False
+            return
+        condition = {'IfMatch': etag}
+    try:
+        obj.put(Body=body, **condition)
+    except ClientError as error:
+        if not s3_conflict(error):
+            raise
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        #Release only our own lock, using the ETag from the same GET.
+        raw, etag = read_object(LOCK_KEY)
+        if json.loads(raw).get('owner') == owner:
+            obj.put(Body=b'{"owner": null}', IfMatch=etag)
 
-retrieve_counter = 0
 
-for index in all_df_masters.index:
+def is_true(value):
+    return str(value).strip().lower() in ('true', '1', '1.0', 'yes')
 
-    current_status = all_df_masters.loc[index, "status"]
 
-    if current_status in ['validating', 'in_progress']:
+def master_for_request(row):
+    #CSV is read as strings to avoid corrupting credentials or identifiers.
+    df_master = row.to_frame().T.reset_index(drop=True)
+    for col in df_master.columns:
+        if 'Maximum number' in col:
+            df_master[col] = df_master[col].apply(str_to_int)
+    for col in ['Metadata inclusion', 'Use GPT', 'Use own account', 'Use flagship version of GPT', 'Consent']:
+        if col in df_master.columns:
+            df_master[col] = df_master[col].map(is_true)
+    return df_master
 
+
+def request_settings(row):
+    model = row.get('gpt_model', '') or (flagship_model if is_true(row.get('Use flagship version of GPT', False)) else basic_model)
+    temperature = row.get('temperature', default_temperature)
+    if pd.isna(temperature) or str(temperature).strip().lower() in ('', 'none', 'nan'):
+        temperature = None
+    else:
+        temperature = float(temperature)
+    reasoning_effort = row.get('reasoning_effort', default_reasoning_effort)
+    if pd.isna(reasoning_effort) or str(reasoning_effort).strip().lower() in ('', 'nan') or reasoning_effort == 'None':
+        reasoning_effort = None
+    return model, temperature, reasoning_effort
+
+
+def request_key(row):
+    #Reject ambiguous flags rather than silently billing the default account.
+    flag = str(row.get('Use own account', '')).strip().lower()
+    if flag not in ('true', 'false', '1', '0', '1.0', '0.0'):
+        raise ValueError('Invalid Use own account setting.')
+    key = api_key_from_master(row.to_frame().T.reset_index(drop=True))
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError('Missing OpenAI API key for this account.')
+    return key
+
+
+def report_error(submission_id, stage, error):
+    #Exception text may include private source data or credentials.
+    message = f'{submission_id}: {stage} failed ({type(error).__name__}).'
+    print(message)
+    st.error(message)
+    return message
+
+
+def clear_credentials():
+    return {'Your GPT API key': '', 'CourtListener API token': ''}
+
+
+def response_cost(usage, model, discount):
+    if not isinstance(usage, dict):
+        return None
+    try:
+        input_tokens, output_tokens = usage['input_tokens'], usage['output_tokens']
+        if any(isinstance(t, bool) or not isinstance(t, int) or t < 0 for t in (input_tokens, output_tokens)):
+            return None
+        return (input_tokens * gpt_input_cost(model) + output_tokens * gpt_output_cost(model)) * discount
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def read_batch_lines(client, file_id):
+    if not file_id:
+        return []
+    return [json.loads(line) for line in client.files.content(file_id).text.splitlines() if line.strip()]
+
+
+def parse_answers(record):
+    if not isinstance(record, dict) or record.get('error'):
+        raise ValueError('Request failed.')
+    response = record.get('response')
+    if not isinstance(response, dict) or response.get('status_code') != 200:
+        raise ValueError('Request failed.')
+    body = response.get('body')
+    if not isinstance(body, dict) or body.get('status') not in (None, 'completed'):
+        raise ValueError('Response incomplete.')
+    parts = [part['text'] for item in body.get('output', []) if item.get('type') == 'message'
+             for part in item.get('content', []) if part.get('type') == 'output_text']
+    answers = json.loads(''.join(parts))
+    if not isinstance(answers, dict) or not answers:
+        raise ValueError('Invalid answers.')
+    return answers
+
+
+def append_batch_answers(df_individual, records, row, api_key):
+    #Match by custom_id, not by the order in which GPT returns answers.
+    model, temperature, reasoning_effort = request_settings(row)
+    if 'custom_id' not in df_individual.columns:
+        raise ValueError('Missing custom_id in source data.')
+    ids = df_individual['custom_id'].ne('')
+    if df_individual.loc[ids, 'custom_id'].duplicated().any():
+        raise ValueError('Duplicate custom_id in source data.')
+    by_id = {}
+    for record in records:
+        if not isinstance(record, dict) or not record.get('custom_id'):
+            raise ValueError('Invalid batch response record.')
+        custom_id = record['custom_id']
+        if custom_id in by_id:
+            raise ValueError('Duplicate custom_id in batch output.')
+        by_id[custom_id] = record
+    if set(by_id) - set(df_individual.loc[ids, 'custom_id']):
+        raise ValueError('Unmatched custom_id in batch output.')
+    privacy_required = check_questions_answers() > 0
+    original_cols = set(df_individual.columns) | {COST_COL, 'Note', 'GPT time estimate (seconds)', 'GPT submission time'}
+    answer_columns = {}
+    df_individual = df_individual.astype(object)
+    for index in df_individual.index[ids]:
+        custom_id = df_individual.at[index, 'custom_id']
+        record = by_id.get(custom_id, {})
+        response = record.get('response') or {}
+        body = response.get('body') or {} if isinstance(response, dict) else {}
+        cost = response_cost(body.get('usage'), model, 0.5) if isinstance(body, dict) else None
         try:
-        
-            #Use user's own api key if entered
-            if bool(all_df_masters.loc[index, 'Use own account']) == True:
-    
-                if len(str(all_df_masters.loc[index, 'Your GPT API key'])) > 40:
-
-                     API_key = all_df_masters.loc[index, 'Your GPT API key']
-                    
-            openai.api_key = API_key
-        
-            batch_id = all_df_masters.loc[index, 'batch_id']
-
-            gpt_model = all_df_masters.loc[index, 'gpt_model']
-        
-            #gpt_model = basic_model
-            #if all_df_masters.loc[index, 'Use flagship version of GPT'] == True:
-                #gpt_model = flagship_model
-            #else:        
-                #gpt_model = basic_model
-                
-            #Get batch record
-            batch_record = openai.batches.retrieve(batch_id)
-            
-            output_file_id = ''
-        
-            try:
-        
-                output_file_id = batch_record.output_file_id
-        
-            except:
-        
-                st.warning(f"{batch_id}: output_file_id not yet available.")
-                
-            status = batch_record.status
-    
-            #Print current status change
-            st.info(f"{batch_id}: status == {status}.")
-            print(f"{batch_id}: status == {status}.")
-
-            #Update status etc on all_df_masters
-            all_df_masters.loc[index, 'status'] = status
-            all_df_masters.loc[index, 'output_file_id'] = output_file_id
-
-            #st.write(f"all_df_masters.loc[index] == {all_df_masters.loc[index]}")
-
-            if status == 'completed':
-                
-                batch_response = openai.files.content(output_file_id)
-        
-                df_batch_response = pd.read_json(batch_response.text, lines=True)
-        
-                batch_id_response = {'batch_id': batch_id, 'df_batch_response': df_batch_response, 'gpt_model': gpt_model}
-
-                if 'Your GPT API key' in all_df_masters.columns:
-                    all_df_masters.loc[index, 'Your GPT API key'] = ''
-                    
-                if 'CourtListener API token' in all_df_masters.columns:
-                    all_df_masters.loc[index, 'CourtListener API token'] = ''
-                
-                df_batch_id_response_list.append(batch_id_response)
-    
-                #Update counter 
-                retrieve_counter += 1
-        
-                st.success(f"{batch_id}: status == {status}. Done {retrieve_counter}/{max_retrieve_counter}")
-                print(f"{batch_id}: status == {status}. Done {retrieve_counter}/{max_retrieve_counter}")                
-
-        except Exception as e:
-
-            status = 'error'
-            all_df_masters.loc[index, 'status'] = status
-            
-            print(traceback.format_exc())
-            print(e)
-            st.error(e)
-            
-
-
-# %% [markdown]
-# # Append retrieved output to df_individuals
-
-# %%
-st.subheader("Append GPT output to judgment or file data")
-
-# %%
-if len(df_batch_id_response_list) == 0:
-    
-    st.warning('No GPT output needs to be appended.')
-
-
-# %%
-# Attach add gpt response to df_individual
-
-append_counter = 0
-
-for df_batch_response in df_batch_id_response_list:
-    
-    batch_id = df_batch_response['batch_id']
-    
-    #Get df_individual from aws
-    df_individual = aws_df_get(s3_resource, f"{batch_id}.csv")
-    
-    #for key_body in aws_objects:
-        #if key_body['key'] == f'{batch_id}.csv':
-            #df_individual = pd.read_csv(BytesIO(key_body['body']), index_col=0)
-            #print(f"Succesfully loaded {key_body['key']} as df_individual.")
-            #break
-    
-    #Get df_individual from google sheets
-    #conn_all_df_individuals = st.connection("gsheets_record_all_df_individuals", type=GSheetsConnection, ttl=0)
-    #df_individual = conn_all_df_individuals.read(worksheet = batch_id)
-
-    #Append gpt output to individual
-    df_batch_response = df_batch_response['df_batch_response']
-
-    for gpt_index in df_batch_response.index:
-
-        #Get custom id of GPT case-specific response
-        
-        custom_id = df_batch_response.loc[gpt_index, 'custom_id']
-
-        #Link GPT case-specific response to row in df_individual
-        judgment_index_list = df_individual.index[df_individual['custom_id']==custom_id].tolist()
-
-        if len(judgment_index_list) > 0:
-            
-            judgment_index = judgment_index_list[0]
-            
-            #Get gpt specific answers            
-            try:
-                #The following is for Completion API
-                #answers_string = df_batch_response.loc[gpt_index, 'response']['body']['choices'][0]['message']['content']
-
-                #The following is for Response API for both reasoning and non-reasoning models
-                answers_string = next(o for o in df_batch_response.loc[gpt_index, 'response']["body"]["output"] if o.get("type") == "message")["content"][0]["text"]
-
-                answers_dict = json.loads(answers_string)
-
-            except Exception as e:
-                
-                answers_dict = {'ERROR': 'Unfortunately GPT did not produce a valid answer. Please change your questions and try again.'}
-                
-                print(f"{batch_id}: GPT did not produce a valid JSON.")
-                print(e)
-                
-                st.error(f"{batch_id}: GPT did not produce a valid JSON.")
-
-            #The following is for Completion API
-            #input_tokens = df_batch_response.loc[gpt_index, 'response']['body']['usage']['prompt_tokens']
-            #output_tokens = df_batch_response.loc[gpt_index, 'response']['body']['usage']['completion_tokens']
-
-            #The following is for Response API
-            input_tokens = df_batch_response.loc[gpt_index, 'response']['body']['usage']['input_tokens']
-            output_tokens = df_batch_response.loc[gpt_index, 'response']['body']['usage']['output_tokens']
-
-            #Check GPT answers
-            if check_questions_answers() > 0:
-                
+            answers = parse_answers(record)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            answers = {'ERROR': 'Unfortunately GPT did not produce a valid answer for this request.'}
+        else:
+            if privacy_required:
                 try:
+                    with use_openai_api_key(api_key):
+                        checked, out_tokens, in_tokens = GPT_answers_check(
+                            answers, model, temperature, reasoning_effort, answers_check_system_instruction)
+                    if not isinstance(checked, dict) or set(checked) != set(answers):
+                        raise ValueError('Invalid privacy check.')
+                    answers = checked
+                    privacy_cost = response_cost({'input_tokens': in_tokens, 'output_tokens': out_tokens}, model, 1)
+                    cost = cost + privacy_cost if cost is not None and privacy_cost is not None else None
+                except Exception as error:
+                    #Never publish unchecked answers. Cost is unknown if the check failed.
+                    print(f'Answer privacy check failed ({type(error).__name__}).')
+                    answers = {'ERROR': 'GPT answers could not be checked for privacy compliance.'}
+                    cost = None
+        if COST_COL not in df_individual.columns:
+            df_individual[COST_COL] = ''
+        df_individual.at[index, COST_COL] = '' if cost is None else cost
+        for header, value in answers.items():
+            #Protect every source column, including GPT-prefixed columns, and
+            #keep distinct generated keys from overwriting one another.
+            header = gpt_answer_column(header, original_cols, answer_columns)
+            if str(value).lower().startswith(('your answer.', 'your response.')):
+                value = 'Error. Please try a different question or GPT model.'
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False)
+            if header not in df_individual.columns:
+                df_individual[header] = ''
+            df_individual.at[index, header] = '' if value is None else value
+    #Remove source text as required, including any image payloads.
+    if pop_judgment() > 0:
+        for col in list(df_individual.columns):
+            if col in ('judgment', 'opinions', 'recap_documents', 'extracted_text', 'judgment_b64', 'b64_list') or re.search(r'^(appendix\sto\sjudgment)', col):
+                df_individual.pop(col)
+    #Drop empty columns without coercing numeric-looking strings.
+    df_individual = df_individual.loc[:, (df_individual.notna() & df_individual.ne('')).any(axis=0)].copy()
+    df_individual = df_individual.where(df_individual.notna(), '')
+    return df_individual
 
-                    #Get checked answers and tokens 
-                    redacted_output = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
-            
-                    redacted_answers_dict = redacted_output[0]
-            
-                    redacted_answers_output_tokens = redacted_output[1]
-            
-                    redacted_answers_prompt_tokens = redacted_output[2]
-
-                    #Update to reflect checked answers
-
-                    answers_dict = redacted_answers_dict
-                    
-                    input_tokens += redacted_answers_prompt_tokens
-
-                    output_tokens += redacted_answers_output_tokens
-                        
-                except Exception as e:
-        
-                    print('Answers check failed.')
-                    print(e)
-
-            #Add costs column
-            df_individual.loc[judgment_index, 'GPT cost estimate (USD excl GST)'] = input_tokens*gpt_input_cost(gpt_model)/2 + output_tokens*gpt_output_cost(gpt_model)/2
-
-            #for answers_dict in answers_list:        
-            for answer_index in answers_dict.keys():
-    
-                #Check any errors
-                answer_string = str(answers_dict[answer_index]).lower()
-                
-                if ((answer_string.startswith('your answer.')) or (answer_string.startswith('your response.'))):
-                    
-                    answers_dict[answer_index] = 'Error. Please try a different question or GPT model.'
-    
-                #Append answer to spreadsheet
-    
-                answer_header = answer_index
-    
-                try:
-                
-                    df_individual.loc[judgment_index, answer_header] = answers_dict[answer_index]
-    
-                except:
-    
-                    df_individual.loc[judgment_index, answer_header] = str(answers_dict[answer_index])
-        
-        #Remove judgment, appendices to judgment, opinions and PACER records columns
-        if pop_judgment() > 0:
-            for col in df_individual.columns:
-                if (col in ['judgment', 'opinions', 'recap_documents']) or (re.search(r'^(appendix\sto\sjudgment)', col)):
-                    df_individual.pop(col)
-
-        #Drop empty columns
-        df_individual.replace("", np.nan, inplace=True)
-        df_individual.dropna(how='all', axis=1, inplace=True)
-        df_individual.replace(np.nan, '', inplace=True)
-        
-        #Update df_individual on AWS
-        aws_df_put(s3_resource, df_individual, f'{batch_id}.csv')
-
-        #csv_buffer = StringIO()
-        #df_individual.to_csv(csv_buffer)
-        #s3_resource.Object('lawtodata', f'{batch_id}.csv').put(Body=csv_buffer.getvalue())
-        
-        #Update df_individual on google sheet
-        #conn_all_df_individuals.update(worksheet=batch_id, data=df_individual)                
-
-    append_counter += 1
-    
-    st.success(f"{batch_id} GPT output appended to df_individual and saved online. Done {append_counter}/{len(df_batch_id_response_list)}.")
 
 
 # %% [markdown]
@@ -604,9 +441,6 @@ for df_batch_response in df_batch_id_response_list:
 # %%
 #Activate emails
 ses = get_aws_ses()
-
-# %%
-st.subheader("Send notification emails")
 
 
 # %%
@@ -765,8 +599,8 @@ def send_email(ULTIMATE_RECIPIENT_NAME, ULTIMATE_RECIPIENT_EMAIL, ACCESS_LINK, B
     # Display an error if something goes wrong.	
     
     except ClientError as e:
-        st.error(e.response['Error']['Message'])
-        print(e.response['Error']['Message'])
+        print(f'SES send failed ({type(e).__name__}).')
+        raise
         
     else:
         #st.success(f"Email sent! Message ID: {response['MessageId']}.")        
@@ -814,14 +648,16 @@ def send_error_email(ULTIMATE_RECIPIENT_NAME, ULTIMATE_RECIPIENT_EMAIL, ACCESS_L
     #<h1>LawtoData: an Empirical Legal Research Automator</h1>
 
     # The HTML body of the email.
+    recipient_name_html = escape(str(ULTIMATE_RECIPIENT_NAME))
+    batch_code_html = escape(str(BATCH_CODE))
     BODY_HTML = f"""<html>
     <head></head>
     <body>
     <p>
-    Dear {ULTIMATE_RECIPIENT_NAME}
+    Dear {recipient_name_html}
     </p>
     <p>
-    Ref: {BATCH_CODE}
+    Ref: {batch_code_html}
     </p>
     <p>
     Thank you for using LawtoData. Unfortunately, it was unable to produce your requested data due to an error. My Apologies.
@@ -897,161 +733,155 @@ def send_error_email(ULTIMATE_RECIPIENT_NAME, ULTIMATE_RECIPIENT_EMAIL, ACCESS_L
     # Display an error if something goes wrong.	
     
     except ClientError as e:
-        st.error(e.response['Error']['Message'])
-        print(e.response['Error']['Message'])
+        print(f'SES send failed ({type(e).__name__}).')
+        raise
         
     else:
         st.success(f"Email sent! Message ID: {response['MessageId']}.")        
         print(f"Email sent! Message ID: {response['MessageId']}.")        
 
 
-# %%
-#Get number of notification emails to send
-all_df_masters.fillna('')
-
-emails_counter_total = 0
-
-for index in all_df_masters.index:
-
-    if 'sent_to_user' in all_df_masters.columns:
-        sent_to_user = all_df_masters.loc[index, 'sent_to_user']
-    else:
-        sent_to_user = False
-        all_df_masters.loc[index, 'sent_to_user'] = sent_to_user
-
-    status = all_df_masters.loc[index, 'status']
-
-    if ((status in ['completed', 'error', 'failed']) and (sent_to_user not in [True, 1, 'yes', 'Yes', '1'])):
-        emails_counter_total += 1
-
-if emails_counter_total == 0:
-    st.warning('No emails need to be sent.')
-
-# %%
-#Send emails
-
-email_sent_counter = 0
-
-for index in all_df_masters.index:
-
-    email_sent = False
-
-    status = all_df_masters.loc[index, 'status']
-    
-    sent_to_user = all_df_masters.loc[index, 'sent_to_user']
-
-    if ((status in ['completed', 'error', 'failed']) and (sent_to_user not in [True, 1, 'yes', 'Yes', '1'])):
-
-        name = 'anonymous user'
-
-        if not pd.isna(all_df_masters.loc[index, 'Your name']):
-
-            name = str(all_df_masters.loc[index, 'Your name'])
-                        
-        email = str(all_df_masters.loc[index, 'Your email address'])
-
-        batch_id = str(all_df_masters.loc[index, 'batch_id'])
-        
-        link = 'https://lawtodata.streamlit.app/BATCH'
-
-        try:
-            if status == 'completed':
-                send_email(ULTIMATE_RECIPIENT_NAME = name, 
-                           ULTIMATE_RECIPIENT_EMAIL = email, 
-                           ACCESS_LINK = link , 
-                           BATCH_CODE = batch_id
-                          )
-
-                email_sent = True
-
-            if status in ['error', 'failed']:
-                send_error_email(ULTIMATE_RECIPIENT_NAME = name, 
-                           ULTIMATE_RECIPIENT_EMAIL = email, 
-                           ACCESS_LINK = link , 
-                           BATCH_CODE = batch_id
-                          )
-
-                email_sent = True
-
-            if email_sent == True:
-    
-                all_df_masters.loc[index, 'sent_to_user'] = 1
-    
-                email_sent_counter += 1
-                
-                st.success(f'{batch_id} for {name} at {email} successfully emailed. Done {email_sent_counter}/{emails_counter_total}.')
-                print(f'{batch_id} for user {name} at {email} successfully emailed. Done {email_sent_counter}/{emails_counter_total}.')
-
-        except Exception as e:
-            st.error(f"{batch_id} not emailed to user {name} at {email}. status == {status}")
-            print(f"{batch_id} not emailed to user {name} at {email}. status == {status}")
-
-            st.error(f"{e}")
-            print(f"{e}")
-
-
 # %% [markdown]
-# # Finish
+# # Process queued requests, retrieve results and send notifications
 
 # %%
-st.subheader("Finish")
+def run_batch_worker():
+    with worker_lock() as acquired:
+        if not acquired:
+            st.warning('Another BATCH_GET worker holds the S3 lock. No requests processed.')
+            print('Another BATCH_GET worker holds the S3 lock.')
+            return
 
-# %%
-#Upload all_df_masters to aws if needed
+        st.subheader('Load records')
+        #Assign persistent IDs to legacy rows and new submissions on first sight.
+        all_df_masters = aws_df_update_atomic(ensure_submission_ids)
 
-#Identify a list of rows to update
-indices_to_update = []
-
-for index in all_df_masters.index:
-    if all_df_masters.loc[index, 'status'] != all_df_masters_current.loc[index, 'status']:
-        indices_to_update.append(index)
-
-#If need to update
-if len(indices_to_update) > 0:
-    
-    #Get the lastest all_df_masters
-    all_df_masters_latest = aws_df_get(s3_resource, 'all_df_masters.csv')
-
-    for index in indices_to_update:
-        for col in all_df_masters.columns:
-
+        st.subheader('Scrape judgments and submit as batches to GPT')
+        queued = all_df_masters[all_df_masters['status'].eq('to_process')]
+        if queued.empty:
+            st.warning('No requests need to be submitted.')
+        for _, row in queued.iterrows():
+            submission_id = row['submission_id']
+            #Persist the claim BEFORE contacting GPT. An interruption must not
+            #cause automatic resubmission of a potentially billable request.
+            update_submission(submission_id, status='submitting', worker_error='')
             try:
-                all_df_masters_latest.loc[index, col] = all_df_masters.loc[index, col]
-                
-            except Exception as e:
-                
-                print(f"{col} of {type(all_df_masters.loc[index, col])} not saved, trying to convert type of all_df_masters_latest[{col}] to 'object'.")
+                request_key(row)  #Validate selection before scraping or submitting.
+                df_master = master_for_request(row)
+                model, temperature, reasoning_effort = request_settings(row)
+                df_master.loc[0, 'gpt_model'] = model
+                df_master['temperature'] = temperature
+                df_master['reasoning_effort'] = reasoning_effort
+            except Exception as error:
+                msg = report_error(submission_id, 'submission settings', error)
+                update_submission(submission_id, status='error', worker_error=msg, **clear_credentials())
+                continue
+            try:
+                result = gpt_batch_input_submit(df_master.loc[0, 'jurisdiction_page'], df_master)
+                batch_record = result['batch_record']
+                batch_id = batch_record.id
+                input_file_id = batch_record.input_file_id
+                status = batch_record.status
+            except Exception as error:
+                #An API timeout may mean OpenAI accepted the submission. Do not
+                #automatically try again or discard the key before review.
+                msg = report_error(submission_id, 'submission', error)
+                update_submission(submission_id, status='submission_review', worker_error=msg)
+                continue
+            #Persist the identifiers even if the individual CSV upload fails.
+            update_submission(submission_id, batch_id=batch_id, input_file_id=input_file_id,
+                              gpt_batch_status=status, gpt_model=model,
+                              temperature=temperature, reasoning_effort=reasoning_effort)
+            try:
+                write_individual(batch_id, result['df_individual'])
+            except Exception as error:
+                msg = report_error(submission_id, 'source CSV upload', error)
+                update_submission(submission_id, status='submission_review', worker_error=msg)
+                continue
+            #Do not mark completed until answers have been saved; this also
+            #handles batches that become terminal unusually quickly.
+            update_submission(submission_id, status='validating', worker_error='')
+            st.success(f'{batch_id} submitted to GPT and source data saved online.')
 
-                if isinstance(all_df_masters.loc[index, col], list):
-                
-                    all_df_masters_latest[col] = all_df_masters_latest[col].astype('object')
-                    
-                    all_df_masters_latest.at[index, col] = all_df_masters.loc[index, col]
+        st.subheader('Retrieve GPT output and append to judgment or file data')
+        all_df_masters = aws_df_update_atomic(ensure_submission_ids)
+        #Include expired/cancelled records left by earlier workers. Only retry
+        #pending records, not already published results or known failures.
+        pending = all_df_masters[all_df_masters['status'].isin(PENDING_STATUSES | {'expired', 'cancelled'})]
+        if pending.empty:
+            st.warning('No batches are pending retrieval.')
+        for _, row in pending.iterrows():
+            submission_id = row['submission_id']
+            batch_id = row.get('batch_id', '')
+            try:
+                api_key = request_key(row)
+                client = get_openai_client(api_key=api_key)
+                batch_record = client.batches.retrieve(batch_id)
+                status = batch_record.status
+                output_file_id = batch_record.output_file_id or ''
+                error_file_id = getattr(batch_record, 'error_file_id', None) or ''
+                fields = {'gpt_batch_status': status, 'output_file_id': output_file_id,
+                          'error_file_id': error_file_id, 'worker_error': ''}
+                if status in PENDING_STATUSES:
+                    update_submission(submission_id, status=status, **fields)
+                    st.info(f'{batch_id}: status == {status}.')
+                    continue
+                if status not in TERMINAL_STATUSES:
+                    raise ValueError('Unknown batch status.')
+                if status == 'failed' or (status in ('expired', 'cancelled') and not output_file_id):
+                    update_submission(submission_id, status='failed', **fields, **clear_credentials())
+                    continue
+                if not output_file_id:
+                    raise ValueError('Terminal batch has no output file.')
+                #Keep local status pending until the final CSV has been written.
+                #If retrieval or S3 upload fails, the next run can retry it.
+                df_individual = read_individual_for_processing(batch_id, output_file_id)
+                if df_individual is not None:
+                    records = read_batch_lines(client, output_file_id)
+                    records += read_batch_lines(client, error_file_id)
+                    df_individual = append_batch_answers(df_individual, records, row, api_key)
+                    write_individual(batch_id, df_individual, output_file_id=output_file_id)
+                #Use completed for downloadable partial output, retain the actual
+                #OpenAI terminal status separately for administrators.
+                update_submission(submission_id, status='completed', **fields, **clear_credentials())
+                st.success(f'{batch_id}: GPT output saved online ({status}).')
+            except Exception as error:
+                msg = report_error(submission_id, 'retrieval or result saving', error)
+                update_submission(submission_id, worker_error=msg)
+                #Do not erase credentials or mark a transient failure as final.
 
-                    print(f"{col} of {type(all_df_masters.loc[index, col])} now saved.")
+        st.subheader('Send notification emails')
+        all_df_masters = aws_df_update_atomic(ensure_submission_ids)
+        email_rows = all_df_masters[all_df_masters['status'].isin({'completed', 'error', 'failed'})]
+        email_rows = email_rows[~email_rows['sent_to_user'].map(is_true)]
+        if email_rows.empty:
+            st.warning('No emails need to be sent.')
+        for _, row in email_rows.iterrows():
+            submission_id = row['submission_id']
+            status = row['status']
+            batch_id = row.get('batch_id', '')
+            name = row.get('Your name', '') or 'anonymous user'
+            email = row.get('Your email address', '')
+            try:
+                notify = send_email if status == 'completed' else send_error_email
+                notify(ULTIMATE_RECIPIENT_NAME=name, ULTIMATE_RECIPIENT_EMAIL=email,
+                       ACCESS_LINK='https://lawtodata.streamlit.app/BATCH', BATCH_CODE=batch_id)
+            except Exception as error:
+                report_error(submission_id, 'notification', error)
+                continue
+            #Persist independently of status, immediately after SES succeeds.
+            update_submission(submission_id, sent_to_user=1)
+            st.success(f'{submission_id}: notification sent.')
 
-            except Exception as e2:
-                
-                print(f"{col} still not saved after converting type of all_df_masters_latest[{col}] to 'object'.")
+        st.subheader('Finish')
+        st.success('Batch worker finished. All master updates were conditional writes.')
+        reviews, _ = read_csv(MASTER_KEY)
+        review_count = reviews['status'].isin({'submitting', 'submission_review'}).sum()
+        if review_count:
+            st.warning(f'{review_count} submission(s) require manual review before any resubmission.')
+            print(f'{review_count} submission(s) require manual review before any resubmission.')
 
-                print(e2)
 
-    #Upload onto AWS
-    aws_df_put(s3_resource, all_df_masters_latest, 'all_df_masters.csv')
+#Execute all side effects inside the lock's try/finally scope.
+run_batch_worker()
 
-    #csv_buffer = StringIO()
-    #all_df_masters_latest.to_csv(csv_buffer)
-    #s3_resource.Object('lawtodata', 'all_df_masters.csv').put(Body=csv_buffer.getvalue())
-
-    st.success(f"Updated all_df_masters.csv online." )
-    print(f"Updated all_df_masters.csv online." )
-
-else:
-    
-    st.warning(f"No need to update all_df_masters.csv online." )
-    print(f"No need to update all_df_masters.csv online." )
-
-#Update google sheet for all_df_masters
-#conn_all_df_masters.update(worksheet="Sheet1", data=all_df_masters)
-
-# %%

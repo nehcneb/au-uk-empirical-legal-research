@@ -991,7 +991,7 @@ from functions.gpt_functions import basic_model#, flagship_model#, role_content
 # %%
 #For getting judgments from the Federal Court if unavailable in OALC
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def fca_run(df_master):
     df_master = df_master.fillna('')
 
@@ -1080,7 +1080,7 @@ def fca_run(df_master):
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def fca_batch(df_master):
     df_master = df_master.fillna('')
 

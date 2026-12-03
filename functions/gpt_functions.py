@@ -44,6 +44,10 @@ import copy
 #import time
 import traceback
 from functools import reduce
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import sleep
+from random import uniform
 
 #OpenAI
 import openai
@@ -87,6 +91,8 @@ gpt_stats.sort_index(ascending=True, inplace = True)
 
 gpt_stats['REASONING'] = gpt_stats['REASONING'].apply(lambda x: ast.literal_eval(str(x)))
 
+gpt_stats['TEMPERATURE'] = gpt_stats['TEMPERATURE'].apply(lambda x: ast.literal_eval(str(x)))
+
 gpt_stats['REASONING_EFFORTS'] = gpt_stats['REASONING_EFFORTS'].apply(lambda x: ast.literal_eval(x) if (not pd.isna(x)) else [])
 
 gpt_models_list = list(gpt_stats.index)
@@ -95,31 +101,46 @@ gpt_reasoning_models_list = list(gpt_stats[gpt_stats['REASONING']].index)
 
 # %%
 #GPT default model to use
-basic_model = 'gpt-4.1-mini'
+#basic_model = 'gpt-4.1-mini'
+basic_model = 'gpt-6-luna'
 
 #Legacy as of 5 Feb 2026. Not used anymore. Keeping it just to avoid coding inconsistency.
-flagship_model = 'gpt-4.1-mini'
+#flagship_model = 'gpt-4.1-mini'
+flagship_model = 'gpt-6-luna'
 
 # %%
 default_temperature = 0.1
 
-
 # %%
 #These are the finest intersection of reasoning efforts for all reasoning models
 reasoning_effort_col = gpt_stats[gpt_stats.index.isin(gpt_reasoning_models_list)]['REASONING_EFFORTS']
-reasoning_effort_list = list(reduce(set.intersection, map(set, reasoning_effort_col)))
+#Prefer medium, then lower/higher supported efforts, in a stable order.
+reasoning_effort_priority = ['medium', 'low', 'high', 'minimal', 'none', 'xhigh']
+common_reasoning_efforts = reduce(set.intersection, map(set, reasoning_effort_col)) if len(reasoning_effort_col) else set()
+reasoning_effort_list = sorted(common_reasoning_efforts, key=lambda effort: (reasoning_effort_priority.index(effort) if effort in reasoning_effort_priority else len(reasoning_effort_priority), effort))
 
-#st.write(f'reasoning_effort_col == {reasoning_effort_col}')
-#st.write(f'reasoning_effort_list == {reasoning_effort_list}')
+#Set default reasoning effort
+if gpt_stats.loc[basic_model, 'REASONING']:
 
-#reasoning_effort_list = ['medium', 'high']
+    reasoning_efforts = gpt_stats.loc[basic_model, 'REASONING_EFFORTS']
 
-default_reasoning_effort = reasoning_effort_list[0]
+    default_reasoning_effort = reasoning_efforts[0] if reasoning_efforts else None
+
+else:
+
+    default_reasoning_effort = reasoning_effort_list[0] if reasoning_effort_list else None
+
+# %%
+#Report
+print(f"""GPT default settings:
+basic_model == {basic_model}
+default_temperature == {default_temperature}
+default_reasoning_effort == {default_reasoning_effort}
+""")
 
 # %%
 #Upperbound on the length of questions for GPT
 question_characters_bound = 5120
-
 
 # %%
 #Upperbound on the length of system instruction for GPT
@@ -129,12 +150,7 @@ system_characters_bound = 5120
 # %%
 #Create function to split a string into a list by line
 def split_by_line(x):
-    y = x.split('\n')
-    for i in y:
-        if len(i) == 0:
-            y.remove(i)
-    return y
-
+    return [line for line in x.split('\n') if line.strip()]
 
 
 # %%
@@ -154,7 +170,6 @@ def dict_to_string(x_dict):
     return x_str
 
 
-
 # %%
 #Create function to convert a str into a dictionary with a dummy key
 def GPT_label_dict(x_str_list_dict):
@@ -168,7 +183,7 @@ def GPT_label_dict(x_str_list_dict):
     
     if isinstance(x_str_list_dict, list):
 
-        GPT_index = 1
+        GPT_index = 0
 
         for i in x_str_list_dict:
                         
@@ -203,21 +218,50 @@ def default_example(questions_json):
 
 
 # %%
-#Check validity of API key
+#API keys are scoped to the current execution, never the global OpenAI module.
+_openai_api_key = ContextVar('openai_api_key', default=None)
 
-@st.cache_data(show_spinner = False)
-def is_api_key_valid(key_to_check):
-    
-    openai.api_key = key_to_check
-    
+@contextmanager
+def use_openai_api_key(api_key):
+    #GPT-disabled runs may have no key. A client cannot be created without one.
+    token = _openai_api_key.set(api_key if isinstance(api_key, str) and api_key.strip() else None)
     try:
-        completion = openai.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[{"role": "user", "content": 'Hi'}], 
-            max_tokens = 1
-        )
-    except:
+        yield
+    finally:
+        _openai_api_key.reset(token)
+
+
+def get_openai_client(api_key=None):
+    if api_key is None:
+        api_key = _openai_api_key.get()
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise RuntimeError('No OpenAI API key is set for this request. Use use_openai_api_key().')
+    return openai.OpenAI(api_key=api_key)
+
+
+def api_key_from_master(df_master):
+    own_account = str(df_master.loc[0, 'Use own account']).strip().lower()
+    if own_account in ('true', '1', '1.0'):
+        return df_master.loc[0, 'Your GPT API key']
+    if own_account in ('false', '0', '0.0'):
+        from functions.common_functions import API_key
+        return API_key
+    raise ValueError('Invalid Use own account setting.')
+
+
+#Check validity of API key
+def is_api_key_valid(key_to_check):
+
+    if not isinstance(key_to_check, str) or not key_to_check.strip():
         return False
+
+    try:
+        get_openai_client(api_key=key_to_check).models.retrieve(basic_model)
+
+    except Exception as e:
+        print(f"API key validation failed: {e}")
+        return False
+
     else:
         return True
 
@@ -238,7 +282,6 @@ def convert_gpt_pricing(cost_str):
     return cost_per_token
 
 
-
 # %%
 def tokens_cap(gpt_model):
 
@@ -246,14 +289,68 @@ def tokens_cap(gpt_model):
 
     return tokens_cap
 
-def max_output(gpt_model, messages_for_GPT):
-    
-    max_output_tokens = int(gpt_stats.loc[gpt_model, 'context_window'] - num_tokens_from_string(str(messages_for_GPT), "cl100k_base")) #For gpt-4.1, token limit covering both BOTH and output is 1,047,576, while the output limit is 32,768.
+class ContextWindowError(ValueError):
+    """The estimated input leaves no room for output tokens."""
 
+
+def max_output(gpt_model, messages_for_GPT):
+    #Count textual input, but estimate image tokens from image dimensions,
+    #not the length of the base64 transport encoding.
+    text_messages = []
+    image_tokens = 0
+    for message in messages_for_GPT:
+        text_message = dict(message)
+        content = message.get('content')
+        if isinstance(content, list):
+            text_content = []
+            for part in content:
+                if isinstance(part, dict) and part.get('type') == 'input_image':
+                    image_tokens += calculate_image_token_cost(
+                        part['image_url'], detail=part.get('detail', 'auto'))
+                    #Keep the message structure, not the base64 payload.
+                    text_content.append({'type': 'input_image'})
+                else:
+                    text_content.append(part)
+            text_message['content'] = text_content
+        text_messages.append(text_message)
+
+    #Token counting remains an estimate; vision tokenisation varies by model.
+    input_tokens = num_tokens_from_string(str(text_messages), "cl100k_base") + image_tokens
+    max_output_tokens = int(gpt_stats.loc[gpt_model, 'context_window']) - input_tokens
     output_limit = int(gpt_stats.loc[gpt_model, 'max_output_tokens'])
-    
-    return int(min(output_limit, abs(max_output_tokens)))
-    
+
+    if max_output_tokens <= 0:
+        raise ContextWindowError(f"The estimated input exceeds or fills the context window of {gpt_model}.")
+
+    return min(output_limit, max_output_tokens)
+
+
+def gpt_answer_column(answer_key, reserved_columns, answer_columns):
+    #Map each answer key to one stable, unique column for this processing run.
+    #Never overwrite source data, bookkeeping columns, or another answer.
+    if answer_key not in answer_columns:
+        occupied = set(reserved_columns) | set(answer_columns.values())
+        header = answer_key
+        if not header or header in occupied:
+            header = 'GPT output: ' + (answer_key or 'unnamed answer')
+        base_header = header
+        suffix = 2
+        while header in occupied:
+            header = f'{base_header} ({suffix})'
+            suffix += 1
+        answer_columns[answer_key] = header
+    return answer_columns[answer_key]
+
+
+def append_gpt_answer(df, row_index, header, value):
+    #Use a scalar cell assignment; preserve structured values as JSON text.
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
+    if header not in df.columns:
+        df[header] = pd.Series(index=df.index, dtype=object)
+    df.at[row_index, header] = value
+
+
 def gpt_input_cost(gpt_model):
 
     input_cost = convert_gpt_pricing(gpt_stats.loc[gpt_model, 'INPUT'])
@@ -265,7 +362,6 @@ def gpt_output_cost(gpt_model):
     output_cost = convert_gpt_pricing(gpt_stats.loc[gpt_model, 'OUTPUT'])
 
     return output_cost
-
 
 
 # %%
@@ -360,7 +456,6 @@ role_content = """You are a legal research assistant helping an academic researc
 You must answer the questions based only on information contained in the judgment, record or metadata. Where your answers come from specific paragraphs, pages or sections of the judgment, record or metadata, you must include references to those paragraphs, pages or sections. You must also explain the reasoning, assumptions, and any external knowledge used for your answers.
 If you cannot answer a question based on the judgment, record or metadata, do not make up information, but instead write 'answer not found'."""
 #Respond in JSON form. In your response, produce as many keys as you need. 
-
 
 # %%
 #Guidance on system role
@@ -458,44 +553,75 @@ def gpt_get_custom_id(judgment_json):
     return custom_id
 
 
+# %%
+#Determine compatible temperature and reasoning effort parameters
+
+def gpt_compatible_params(gpt_model, temperature, reasoning_effort):
+
+    params = {}
+
+    #Handle missing values
+    if pd.isna(reasoning_effort):
+        reasoning_effort = None
+
+    if pd.isna(temperature):
+        temperature = None
+
+    if not gpt_stats.loc[gpt_model, 'REASONING']:
+
+        if gpt_stats.loc[gpt_model, 'TEMPERATURE'] and (temperature is not None):
+            params['temperature'] = temperature
+
+    else:
+
+        supported_efforts = gpt_stats.loc[gpt_model, 'REASONING_EFFORTS']
+
+        if (reasoning_effort is None) and ('none' in supported_efforts):
+            reasoning_effort = 'none'
+
+        #Check whether the selected reasoning effort is supported
+        if (reasoning_effort is not None) and (reasoning_effort not in supported_efforts):
+            raise ValueError(f"Reasoning effort '{reasoning_effort}' is not supported by {gpt_model}.")
+
+        if reasoning_effort is not None:
+            params['reasoning'] = {"effort": reasoning_effort}
+
+        if gpt_stats.loc[gpt_model, 'TEMPERATURE'] and (reasoning_effort == 'none') and (temperature is not None):
+            params['temperature'] = temperature
+
+    return params
+
 
 # %%
 #Function for getting instant response from some messages
 
 def gpt_response(gpt_model = basic_model, temperature = default_temperature, reasoning_effort = default_reasoning_effort, messages_for_GPT = [{"role": "user", "content": 'Say hello in JSON'}]):
 
-    #os.environ["OPENAI_API_KEY"] = API_key
-
-    #openai.api_key = API_key
-    
-    #client = OpenAI()
+    #Use the API key scoped to this request.
+    client = get_openai_client()
     
     #Decide params based on the kind of model
     
-    if gpt_stats.loc[gpt_model, 'REASONING']:
-
-        temperature = None
-
-    else:
-
-        reasoning_effort = None
+    params = gpt_compatible_params(gpt_model, temperature, reasoning_effort)
 
     #print(f'temperature == {temperature}, of type {type(temperature)}')
 
     #print(f'reasoning_effort == {reasoning_effort}, of type {type(reasoning_effort)}')
     
     #Get response
-    response = openai.responses.create(
+    response = client.responses.create(
         model= gpt_model,
         instructions= None,
         input= messages_for_GPT,
         text = {"format": { "type": "json_object" }},
-        reasoning = {"effort": reasoning_effort},
-        temperature = temperature,
+        **params,
         max_output_tokens = max_output(gpt_model, messages_for_GPT),
         store = False
     )
     
+    if response.status != "completed":
+        raise RuntimeError(f"OpenAI response not completed: {response.status}")
+
     return response
 
 
@@ -520,7 +646,7 @@ For example, if the text given to you is "", you return "".
 #Check _answers_to_check_json for potential privacy infringement
 #Don't add @st.cache_data
 
-def GPT_answers_check(_answers_to_check_json, gpt_model, answers_check_system_instruction):
+def GPT_answers_check(_answers_to_check_json, gpt_model, temperature, reasoning_effort, answers_check_system_instruction):
 
     #Check answers
     
@@ -554,10 +680,13 @@ def GPT_answers_check(_answers_to_check_json, gpt_model, answers_check_system_in
     messages_for_GPT = intro_for_GPT + json_direction + question_to_check
     
     try:
-        response = gpt_response(gpt_model = gpt_model, messages_for_GPT = messages_for_GPT)
+        response = gpt_response(gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, messages_for_GPT = messages_for_GPT)
 
         #To obtain a json directly, use below
         redacted_answers_dict = json.loads(response.output_text)
+
+        if not isinstance(redacted_answers_dict, dict) or (set(redacted_answers_dict) != set(redacted_answers_json)):
+            raise ValueError('Invalid answer privacy-check response.')
         
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -573,18 +702,10 @@ def GPT_answers_check(_answers_to_check_json, gpt_model, answers_check_system_in
         
         print('Answers check failed.')
 
-        #Create placeholder GPT answers check output
-        redacted_answers_dict = {}
-        for q_index in q_keys:
-            redacted_answers_dict.update({q_index: error})
+        #Stop processing rather than return unchecked answers
+        raise RuntimeError('Answer privacy check failed.') from error
 
-        redacted_answers_output_tokens = 0
-
-        redacted_answers_prompt_tokens = 0
-        
     return [redacted_answers_dict, redacted_answers_output_tokens, redacted_answers_prompt_tokens]
-
-
 
 # %%
 #Check questions and system instruct strings for potential privacy infringement
@@ -597,7 +718,7 @@ check_string_system_instruction = """You are a compliance officer helping a huma
 #Check _answers_to_check_json for potential privacy infringement
 #Don't add @st.cache_data
 
-def GPT_str_json_check(_str_json_to_check, gpt_model, check_string_system_instruction):
+def GPT_str_json_check(_str_json_to_check, gpt_model, temperature, reasoning_effort, check_string_system_instruction):
 
     #Convert json to string first
 
@@ -631,14 +752,18 @@ def GPT_str_json_check(_str_json_to_check, gpt_model, check_string_system_instru
     
     #Create user instruction
     
-    messages_for_GPT = [{"role": "user", "content": check_string_questions}]
+    messages_for_GPT = [{"role": "developer", "content": check_string_system_instruction},
+                        {"role": "user", "content": check_string_questions}]
         
     try:
         
-        response = gpt_response(gpt_model = gpt_model, messages_for_GPT = messages_for_GPT)
+        response = gpt_response(gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, messages_for_GPT = messages_for_GPT)
 
         #To obtain a json directly, use below
         redacted_str_dict = json.loads(response.output_text)
+
+        if not isinstance(redacted_str_dict, dict) or (set(redacted_str_dict) != {'cleaned_text', 'redaction'}) or not all(isinstance(value, str) for value in redacted_str_dict.values()):
+            raise ValueError('Invalid text privacy-check response.')
         
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -653,15 +778,11 @@ def GPT_str_json_check(_str_json_to_check, gpt_model, check_string_system_instru
         
         print('Answers check failed.')
 
-        #Create placeholder GPT answers check output
-        redacted_str_dict = {'cleaned_text': _str_json_to_check, 'redaction': ''}
-
-        redacted_answers_output_tokens = 0
-
-        redacted_answers_prompt_tokens = 0
+        #Stop processing rather than return unchecked text
+        raise RuntimeError('Text privacy check failed.') from error
 
     #Display any redaction
-    redaction = list(redacted_str_dict.values())[-1]
+    redaction = redacted_str_dict['redaction']
     
     if len(redaction) > 0:
                         
@@ -674,7 +795,6 @@ def GPT_str_json_check(_str_json_to_check, gpt_model, check_string_system_instru
     #redacted_str_dict is of the format {'cleaned_text': str, 'redaction': str}
 
 
-
 # %% [markdown]
 # # GPT output following GPT-generated example
 
@@ -682,8 +802,37 @@ def GPT_str_json_check(_str_json_to_check, gpt_model, check_string_system_instru
 # ## GPT generation of answer schema and example
 
 # %%
-example_system_instruction = """You are a data extraction assistant. Your job is to design optimal JSON schemas for structured data extraction from text or images. The JSON output will be parsed directly into a row of a Pandas DataFrame, so every key must be a valid Python identifier, and every value must be a primitive type (string, integer, float, boolean, or null) — no nested objects or arrays.
+example_system_instruction = """You are a data extraction assistant. Your job is to design optimal JSON schemas for structured data extraction from text or images. The JSON output will be parsed directly into a row of a Pandas DataFrame, so the sample_row must be a flat object with descriptive keys beginning with GPT output and primitive values (string, integer, float, boolean, or null). The schema may contain nested field descriptions.
 """
+
+#Validate both generated and uploaded examples before using them in prompts.
+def parse_example_row(example):
+    if isinstance(example, str):
+        example = json.loads(example)
+        #Support previously saved, double-encoded examples.
+        if isinstance(example, str):
+            example = json.loads(example)
+    if not isinstance(example, dict) or not example:
+        raise ValueError('Example must be a non-empty JSON object.')
+    if not all(isinstance(key, str) and key.strip() for key in example):
+        raise ValueError('Example keys must be non-empty strings.')
+    if not all(value is None or isinstance(value, (str, int, float, bool)) for value in example.values()):
+        raise ValueError('Example values must be primitive JSON values.')
+    return example
+
+
+def validated_sample_row(schema_example):
+    if not isinstance(schema_example, dict):
+        raise ValueError('Schema/example response must be a JSON object.')
+    sample_row = schema_example['sample_row']
+    if not isinstance(sample_row, dict):
+        raise ValueError('sample_row must be a JSON object.')
+    sample_row = parse_example_row(sample_row)
+    schema = schema_example['schema']
+    if not isinstance(schema, dict) or set(schema) != set(sample_row):
+        raise ValueError('Schema and sample_row must have the same fields.')
+    return sample_row
+
 
 
 # %%
@@ -722,17 +871,8 @@ def GPT_schema_example(_questions_json_or_string, _system_instruction, GPT_activ
     
     #Create user instruction
     
-    messages_for_GPT = [{"role": "user", "content": example_questions}]
-
-    #Decide params based on the kind of model
-
-    if gpt_stats.loc[gpt_model, 'REASONING']:
-
-        temperature = None
-
-    else:
-
-        reasoning_effort = None
+    messages_for_GPT = [{"role": "developer", "content": example_system_instruction},
+                        {"role": "user", "content": example_questions}]
 
     #Determine status of whether gpt example successfully generated
     gpt_generated_example_success = False
@@ -745,6 +885,7 @@ def GPT_schema_example(_questions_json_or_string, _system_instruction, GPT_activ
             
             #To obtain a json directly, use below
             scheme_example_dict = json.loads(response.output_text)
+            sample_row = validated_sample_row(scheme_example_dict)
             
             #Obtain tokens
             response_json = json.loads(response.to_json())
@@ -755,9 +896,9 @@ def GPT_schema_example(_questions_json_or_string, _system_instruction, GPT_activ
 
             gpt_generated_example_success = True
 
-            print(f'GPT successfully generated this example JSON: {list(scheme_example_dict.values())[-1]}')
+            print(f'GPT successfully generated this example JSON: {sample_row}')
 
-            #st.success(f"In the spreadsheets to be produced, answers to your questions will appear under the following headings: {list(list(scheme_example_dict.values())[-1].keys())}")
+            #st.success(f"In the spreadsheets to be produced, answers to your questions will appear under the following headings: {list(sample_row.keys())}")
         
         except Exception as error:
 
@@ -796,14 +937,12 @@ def GPT_schema_example(_questions_json_or_string, _system_instruction, GPT_activ
     #scheme_example_dict is of the format {'schema': dict, 'sample_row': json}
 
 
-
 # %% [markdown]
 # ## GPT instant response
 
 # %%
 #Define GPT answer function for each judgment in json form, YES TOKENS
 
-@st.cache_data(show_spinner = False)
 def GPT_json(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction):
     #'question_json' variable is a json of questions to GPT
 
@@ -831,6 +970,8 @@ def GPT_json(questions_json, answers_json, judgment_json, gpt_model, temperature
         
         #To obtain a json directly
         answers_dict = json.loads(response.output_text)
+        if not isinstance(answers_dict, dict) or not answers_dict:
+            raise ValueError("GPT did not return a non-empty JSON object.")
 
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -842,18 +983,12 @@ def GPT_json(questions_json, answers_json, judgment_json, gpt_model, temperature
         return [answers_dict, output_tokens, prompt_tokens]
 
     except Exception as error:
-
-        gpt_error_text = f'GPT failed to produce answers due to error: {error}'
-        
+        #Never return the example row as real answers.
+        #Do not expose potentially sensitive exception details in the spreadsheet.
+        gpt_error_text = f'GPT failed to produce answers ({type(error).__name__}).'
         print(gpt_error_text)
+        return [{'Note': gpt_error_text}, 0, 0]
 
-        if isinstance(answers_json, str):
-
-            answers_json = json.loads(answers_json)
-            
-        answers_json.update({'Note': gpt_error_text})
-        
-        return [answers_json, 0, 0]
 
 
 # %%
@@ -862,7 +997,6 @@ def GPT_json(questions_json, answers_json, judgment_json, gpt_model, temperature
 #The following function DOES NOT check for existence of questions for GPT
     # To so check, active line marked as #*
 
-@st.cache_data(show_spinner = False)
 def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, gpt_model, temperature, reasoning_effort, system_instruction):
     # Variable questions_json refers to the json of questions
     # Variable df_individual refers to each respondent's df
@@ -881,18 +1015,18 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
     if (int(GPT_activation) > 0) and (check_questions_answers() > 0):
 
         #Check system instruction
-        system_instruction_checked_response = GPT_str_json_check(system_instruction, gpt_model, check_string_system_instruction)
+        system_instruction_checked_response = GPT_str_json_check(system_instruction, gpt_model, temperature, reasoning_effort, check_string_system_instruction)
         
-        system_instruction = list(system_instruction_checked_response[0].values())[0]
+        system_instruction = system_instruction_checked_response[0]['cleaned_text']
 
         system_instruction_check_output_tokens = system_instruction_checked_response[1]
     
         system_instruction_check_input_tokens = system_instruction_checked_response[-1]
         
         #Check questions
-        questions_checked_response = GPT_str_json_check(questions_json, gpt_model, check_string_system_instruction)
+        questions_checked_response = GPT_str_json_check(questions_json, gpt_model, temperature, reasoning_effort, check_string_system_instruction)
 
-        questions_json = list(questions_checked_response[0].values())[0]
+        questions_json = questions_checked_response[0]['cleaned_text']
     
         questions_check_output_tokens = questions_checked_response[1]
     
@@ -923,13 +1057,7 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
 
             print(f"GPT to follow this uploaded example: {answers_json}")
             
@@ -944,7 +1072,7 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
         #GPT to produce example or insert manually produced example if one hasn't been provided        
         GPT_schema_example_response = GPT_schema_example(questions_json, system_instruction, GPT_activation, gpt_model, temperature, reasoning_effort, example_system_instruction)
 
-        answers_json = list(GPT_schema_example_response[0].values())[-1]
+        answers_json = validated_sample_row(GPT_schema_example_response[0])
 
         answers_output_tokens = GPT_schema_example_response[1]
 
@@ -964,6 +1092,15 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
     #GPT use counter
     gpt_use_counter = 0
     
+    #Reserve source columns and fields the application writes later.
+    reserved_columns = set(df_individual.columns) | {
+        'Note', 'GPT cost estimate (USD excl GST)', 'GPT time estimate (seconds)',
+        'custom_id', 'GPT submission time',
+        f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+        f"Tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+    }
+    answer_columns = {}
+
     for judgment_index in df_individual.index:
         
         judgment_json = df_individual.to_dict('index')[judgment_index]
@@ -1006,10 +1143,17 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
             GPT_output_list = GPT_json(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
             answers_dict = GPT_output_list[0]
 
+            #An unsuccessful extraction has no answers to redact or write.
+            if GPT_output_list[1:] == [0, 0] and set(answers_dict) == {'Note'}:
+                df_individual.loc[judgment_index, 'Note'] = answers_dict['Note']
+                df_individual.loc[judgment_index, 'GPT time estimate (seconds)'] = (datetime.now() - GPT_start_time).total_seconds()
+                #Leave cost unknown, rather than implying a failed request was free.
+                continue
+
             #Check answers for potential policy violation
             if check_questions_answers() > 0:
             
-                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
+                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, temperature, reasoning_effort, answers_check_system_instruction)
 
                 #Get potentially redacted answers and costs
                 answers_dict = GPT_answers_check_output_list[0]
@@ -1023,7 +1167,7 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
 
             #Calculate GPT cost of answering questions
             answers_output_tokens = GPT_output_list[1] + redacted_answers_output_tokens
-            answers_input_tokens  = GPT_output_list[2] + redacted_answers_output_tokens
+            answers_input_tokens  = GPT_output_list[2] + redacted_answers_prompt_tokens
                     
             #Calculate and append GPT finish time and time difference to individual df
             GPT_finish_time = datetime.now()
@@ -1068,14 +1212,8 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
             
     	#Create GPT question headings, append answers to individual spreadsheets, and remove template answers
         for answer_index in answers_dict.keys():
-
-            try:
-            
-                df_individual.loc[judgment_index, answer_index] = answers_dict[answer_index]
-
-            except:
-
-                df_individual.loc[judgment_index, answer_index] = str(answers_dict[answer_index])
+            answer_header = gpt_answer_column(answer_index, reserved_columns, answer_columns)
+            append_gpt_answer(df_individual, judgment_index, answer_header, answers_dict[answer_index])
         
         #Calculate GPT costs
         GPT_cost = (answers_output_tokens + questions_check_output_tokens/len(df_individual))*gpt_output_cost(gpt_model) + (answers_input_tokens + questions_check_input_tokens/len(df_individual))*gpt_input_cost(gpt_model)
@@ -1093,7 +1231,6 @@ def engage_GPT_json(questions_json, df_example, df_individual, GPT_activation, g
 #Define GPT answer function for answers in json form, YES TOKENS
 #For vision
 
-@st.cache_data(show_spinner = False)
 def GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction):
     #'question_json' variable is a json of questions to GPT
 
@@ -1124,7 +1261,7 @@ def GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, tempera
 
     metadata_content = [{"role": "user", "content": ''}]
 
-    metadata_json_raw = judgment_json
+    metadata_json_raw = judgment_json.copy()
 
     for key in ['tokens_raw', 'judgment_b64', 'b64_list']: #'Hyperlink to CommonLII'
         if key in metadata_json_raw.keys():
@@ -1167,6 +1304,8 @@ def GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, tempera
         response = gpt_response(gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, messages_for_GPT = messages_for_GPT)
                                         
         answers_dict = json.loads(response.output_text)
+        if not isinstance(answers_dict, dict) or not answers_dict:
+            raise ValueError("GPT did not return a non-empty JSON object.")
         
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -1175,52 +1314,14 @@ def GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, tempera
         
         prompt_tokens = response_json['usage']['input_tokens']
         
-        #return [answers_dict, output_tokens, prompt_tokens]
-
-        #Check answers
-
-        if check_questions_answers() > 0:
-            
-            try:
-                redacted_output = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
-        
-                redacted_answers_dict = redacted_output[0]
-        
-                redacted_answers_output_tokens = redacted_output[1]
-        
-                redacted_answers_prompt_tokens = redacted_output[2]
-        
-                return [redacted_answers_dict, output_tokens + redacted_answers_output_tokens, prompt_tokens + redacted_answers_prompt_tokens]
-
-                print('Answers checked.')
-                
-            except Exception as e:
-    
-                print('Answers check failed.')
-    
-                print(e)
-    
-                return [answers_dict, output_tokens, prompt_tokens]
-
-        else:
-
-            print('Answers not checked.')
-            
-            return [answers_dict, output_tokens, prompt_tokens]
+        return [answers_dict, output_tokens, prompt_tokens]
 
     except Exception as error:
-        
-        gpt_error_text = f'GPT failed to produce answers due to error: {error}'
-        
+        #Never return the example row as real answers.
+        #Do not expose potentially sensitive exception details in the spreadsheet.
+        gpt_error_text = f'GPT failed to produce answers ({type(error).__name__}).'
         print(gpt_error_text)
-
-        if isinstance(answers_json, str):
-
-            answers_json = json.loads(answers_json)
-            
-        answers_json.update({'Note': gpt_error_text})
-        
-        return [answers_json, 0, 0]
+        return [{'Note': gpt_error_text}, 0, 0]
 
 
 # %%
@@ -1230,7 +1331,6 @@ def GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, tempera
 #The following function DOES NOT check for existence of questions for GPT
     # To so check, active line marked as #*
 
-@st.cache_data(show_spinner = False)
 def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activation, gpt_model, temperature, reasoning_effort, system_instruction):
     # Variable questions_json refers to the json of questions
     # Variable df_individual refers to each respondent's df
@@ -1248,18 +1348,18 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
     if (int(GPT_activation) > 0) and (check_questions_answers() > 0):
 
         #Check system instruction
-        system_instruction_checked_response = GPT_str_json_check(system_instruction, gpt_model, check_string_system_instruction)
+        system_instruction_checked_response = GPT_str_json_check(system_instruction, gpt_model, temperature, reasoning_effort, check_string_system_instruction)
         
-        system_instruction = list(system_instruction_checked_response[0].values())[0]
+        system_instruction = system_instruction_checked_response[0]['cleaned_text']
 
         system_instruction_check_output_tokens = system_instruction_checked_response[1]
     
         system_instruction_check_input_tokens = system_instruction_checked_response[-1]
         
         #Check questions
-        questions_checked_response = GPT_str_json_check(questions_json, gpt_model, check_string_system_instruction)
+        questions_checked_response = GPT_str_json_check(questions_json, gpt_model, temperature, reasoning_effort, check_string_system_instruction)
 
-        questions_json = list(questions_checked_response[0].values())[0]
+        questions_json = questions_checked_response[0]['cleaned_text']
     
         questions_check_output_tokens = questions_checked_response[1]
     
@@ -1288,13 +1388,7 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
 
             print(f"GPT to follow this uploaded example: {answers_json}")
             
@@ -1307,7 +1401,7 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
         #GPT to produce example or insert manually produced example if one hasn't been provided        
         GPT_schema_example_response = GPT_schema_example(questions_json, system_instruction, GPT_activation, gpt_model, temperature, reasoning_effort, example_system_instruction)
 
-        answers_json = list(GPT_schema_example_response[0].values())[-1]
+        answers_json = validated_sample_row(GPT_schema_example_response[0])
 
         answers_output_tokens = GPT_schema_example_response[1]
 
@@ -1326,6 +1420,15 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
     #GPT use counter
     gpt_use_counter = 0
     
+    #Reserve source columns and fields the application writes later.
+    reserved_columns = set(df_individual.columns) | {
+        'Note', 'GPT cost estimate (USD excl GST)', 'GPT time estimate (seconds)',
+        'custom_id', 'GPT submission time',
+        f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+        f"Tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+    }
+    answer_columns = {}
+
     for judgment_index in df_individual.index:
         
         judgment_json = df_individual.to_dict('index')[judgment_index]
@@ -1357,9 +1460,16 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
             GPT_output_list = GPT_b64_json(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
             answers_dict = GPT_output_list[0]
 
+            #An unsuccessful extraction has no answers to redact or write.
+            if GPT_output_list[1:] == [0, 0] and set(answers_dict) == {'Note'}:
+                df_individual.loc[judgment_index, 'Note'] = answers_dict['Note']
+                df_individual.loc[judgment_index, 'GPT time estimate (seconds)'] = (datetime.now() - GPT_start_time).total_seconds()
+                #Leave cost unknown, rather than implying a failed request was free.
+                continue
+
             if check_questions_answers() > 0:
             
-                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
+                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, temperature, reasoning_effort, answers_check_system_instruction)
 
                 #Get potentially redacted answers and costs
                 answers_dict = GPT_answers_check_output_list[0]
@@ -1373,7 +1483,7 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
 
             #Calculate GPT cost of answering questions
             answers_output_tokens = GPT_output_list[1] + redacted_answers_output_tokens
-            answers_input_tokens  = GPT_output_list[2] + redacted_answers_output_tokens
+            answers_input_tokens  = GPT_output_list[2] + redacted_answers_prompt_tokens
                     
             #Calculate and append GPT finish time and time difference to individual df
             GPT_finish_time = datetime.now()
@@ -1404,7 +1514,7 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
 
             metadata_tokens = 0
             
-            metadata_json_for_counting = judgment_json
+            metadata_json_for_counting = judgment_json.copy()
 
             for key in ['tokens_raw', 'judgment_b64', 'b64_list']: #['Hyperlink to CommonLII', 'judgment', 'tokens_raw']:
                 if key in metadata_json_for_counting.keys():
@@ -1431,14 +1541,8 @@ def engage_GPT_b64_json(questions_json, df_example, df_individual, GPT_activatio
             
         #Create GPT question headings and append answers to individual spreadsheets
         for answer_index in answers_dict.keys():
-
-            try:
-            
-                df_individual.loc[judgment_index, answer_index] = answers_dict[answer_index]
-
-            except:
-
-                df_individual.loc[judgment_index, answer_index] = str(answers_dict[answer_index])
+            answer_header = gpt_answer_column(answer_index, reserved_columns, answer_columns)
+            append_gpt_answer(df_individual, judgment_index, answer_header, answers_dict[answer_index])
                 
         #Calculate GPT costs
 
@@ -1477,7 +1581,7 @@ def gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_mod
         #The following is for Response API
         image_content_value = [{"type": "input_text", "text": "Based on the following images:"}]
         
-        for key in ['judgment', 'b64_list']:
+        for key in ['judgment_b64', 'b64_list']:
             if key in judgment_json.keys():
                 for image_b64 in judgment_json[key]:
                     
@@ -1490,6 +1594,9 @@ def gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_mod
                     
                 break
         
+        if len(image_content_value) == 1:
+            raise ValueError("No images available for batch request.")
+
         image_content = [{"role": "user", 
                           "content": image_content_value
                          }
@@ -1514,20 +1621,13 @@ def gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_mod
     #Format for one line in batch input file is
     #{"custom_id": "request-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo-0125", "messages": [{"role": "system", "content": "You are a helpful assistant."},{"role": "user", "content": "Hello world!"}],"max_tokens": 1000}}
 
-    if gpt_stats.loc[gpt_model, 'REASONING']:
-
-        temperature = None
-
-    else:
-
-        reasoning_effort = None
+    params = gpt_compatible_params(gpt_model, temperature, reasoning_effort)
 
     body = {"model": gpt_model, 
         "instructions" : None,
         "input" : messages_for_GPT,
         "text" : {"format": { "type": "json_object" }},
-        "reasoning" : {"effort": reasoning_effort},
-        "temperature" : temperature,
+        **params,
         "max_output_tokens" : max_output(gpt_model, messages_for_GPT),
         "store" : False
         }
@@ -1541,7 +1641,6 @@ def gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_mod
              }
 
     return {"custom_id": custom_id, "oneline": oneline}
-
 
 
 # %%
@@ -1559,13 +1658,7 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
 
             print(f"GPT to follow this uploaded example: {answers_json}")
             
@@ -1578,7 +1671,7 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
         #GPT to produce example or insert manually produced example if one hasn't been provided        
         GPT_schema_example_response = GPT_schema_example(questions_json, system_instruction, GPT_activation, gpt_model, temperature, reasoning_effort, example_system_instruction)
 
-        answers_json = list(GPT_schema_example_response[0].values())[-1]
+        answers_json = validated_sample_row(GPT_schema_example_response[0])
 
         answers_output_tokens = GPT_schema_example_response[1]
 
@@ -1612,7 +1705,13 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
                 break
         
         #Calculate and append number of tokens of judgment, regardless of whether given to GPT
-        judgment_tokens = num_tokens_from_string(str(judgment_json), "cl100k_base")
+        judgment_for_counting = judgment_json.copy()
+        image_tokens = 0
+        for image_key in ['judgment_b64', 'b64_list']:
+            images = judgment_for_counting.pop(image_key, [])
+            if isinstance(images, (list, tuple)):
+                image_tokens += sum(calculate_image_token_cost(image) for image in images)
+        judgment_tokens = num_tokens_from_string(str(judgment_for_counting), "cl100k_base") + image_tokens
         df_individual.loc[judgment_index, f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)"] = judgment_tokens       
 
         #Indicate whether judgment truncated
@@ -1630,7 +1729,11 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
         #Depending on activation status, apply GPT_json function to each judgment, gives answers as a string containing a dictionary
         if ((int(GPT_activation) > 0) and (text_error == False)):
 
-            get_id_oneline = gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction)
+            try:
+                get_id_oneline = gpt_batch_input_id_line(questions_json, answers_json, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction)
+            except ContextWindowError:
+                df_individual.loc[judgment_index, 'Note'] = 'Not sent to GPT: estimated input fills or exceeds the model context window.'
+                continue
             
             df_individual.loc[judgment_index, 'custom_id'] = get_id_oneline['custom_id']
 
@@ -1652,8 +1755,11 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
     #The following steps are based on
     #https://stackoverflow.com/questions/51775175/pandas-dataframe-to-jsonl-json-lines-conversion
     #https://github.com/openai/openai-python/tree/main#file-uploads
-        #Replace 'client.' with 'openai.'
+        #Use a request-scoped OpenAI client.
         #Need to convert jsonl_for_batching to bytes mode, see https://www.datacamp.com/tutorial/string-to-bytes-conversion
+
+    if not batch_input_list:
+        raise ValueError("No valid cases/files to submit to GPT batch.")
 
     df_jsonl = pd.DataFrame(batch_input_list)
 
@@ -1661,14 +1767,15 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
 
     #print(f"jsonl_for_batching == {jsonl_for_batching}")
     
-    batch_input_file = openai.files.create(
+    client = get_openai_client()
+    batch_input_file = client.files.create(
         file = jsonl_for_batching.encode(encoding="utf-8"),
         purpose="batch"
     )
 
     batch_input_file_id = batch_input_file.id
     
-    batch_record = openai.batches.create(
+    batch_record = client.batches.create(
         input_file_id=batch_input_file_id,
         endpoint = "/v1/responses",
         completion_window="24h", 
@@ -1683,6 +1790,42 @@ def gpt_batch_input(questions_json, df_example, df_individual, GPT_activation, g
 
 
 # %%
+#Append to the existing shared CSV without losing concurrent submissions.
+#All writers of this object must use conditional writes, including the batch worker.
+def aws_df_append_atomic(s3_resource, rows, key, bucket='lawtodata', max_attempts=8):
+    obj = s3_resource.Object(bucket, key)
+    for attempt in range(max_attempts):
+        try:
+            response = obj.get()
+        except ClientError as error:
+            if error.response['Error']['Code'] not in ('NoSuchKey', '404', 'NotFound'):
+                raise
+            current = pd.DataFrame()
+            condition = {'IfNoneMatch': '*'}
+        else:
+            #Read the data and ETag from the same GET (not a separate HEAD).
+            body = response['Body']
+            try:
+                current = pd.read_csv(BytesIO(body.read()), index_col=0, dtype=str, keep_default_na=False)
+            finally:
+                body.close()
+            condition = {'IfMatch': response['ETag']}
+
+        updated = pd.concat([current, rows], ignore_index=True)
+        try:
+            obj.put(Body=updated.to_csv().encode('utf-8'), **condition)
+            return
+        except ClientError as error:
+            status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+            code = error.response['Error']['Code']
+            if status not in (409, 412) and code not in ('ConditionalRequestConflict', 'PreconditionFailed'):
+                raise
+            if attempt == max_attempts - 1:
+                raise RuntimeError('Concurrent S3 updates prevented batch submission. Please retry.') from error
+            #Fetch the latest CSV and ETag on the next attempt.
+            sleep(min(0.1 * 2**attempt, 2) + uniform(0, 0.1))
+
+
 #Batch function
 
 @st.dialog("Requesting data")
@@ -1729,7 +1872,7 @@ def batch_request_function():
 
                 st.write('Please enter a valid CourtListener API token. You can sign up for one [here](https://www.courtlistener.com/sign-in/).')
 
-                batch_token_entry = st.text_input(label = 'Your CourtListener API token (mandatory)', value = st.session_state['df_master'].loc[0, 'CourtListener API token'])
+                batch_token_entry = st.text_input(label = 'Your CourtListener API token (mandatory)', type='password', value = st.session_state['df_master'].loc[0, 'CourtListener API token'])
 
                 if st.button(label = 'CONFIRM your CourtListener API token', disabled = bool(st.session_state.batch_submitted)):
                     
@@ -1797,7 +1940,7 @@ def batch_request_function():
                         st.session_state['df_master'].loc[0, 'Maximum number of judgments'] = st.session_state["judgment_counter_max"]
 
                     #Check questions for potential privacy violation
-                    openai.api_key = API_key
+                    #Pass the selected key only to the privacy-check calls below.
 
                     #if df_master.loc[0, 'Use flagship version of GPT'] == True:
                         #gpt_model = flagship_model
@@ -1805,19 +1948,24 @@ def batch_request_function():
                         #gpt_model = basic_model
 
                     gpt_model = df_master.loc[0, 'gpt_model']
+
+                    temperature = df_master.loc[0, 'temperature']
+
+                    reasoning_effort = df_master.loc[0, 'reasoning_effort']
                     
-                    #Check system instruction and questions for privacy violation
-                    if check_questions_answers() > 0:
+                    with use_openai_api_key(API_key):
+                        #Check system instruction and questions for privacy violation
+                        if check_questions_answers() > 0:
 
-                        #Check system instruction
-                        system_instruction_checked_response = GPT_str_json_check(df_master.loc[0, 'System instruction'], gpt_model, check_string_system_instruction)
+                            #Check system instruction
+                            system_instruction_checked_response = GPT_str_json_check(df_master.loc[0, 'System instruction'], gpt_model, temperature, reasoning_effort, check_string_system_instruction)
                                 
-                        df_master.loc[0, 'System instruction'] = list(system_instruction_checked_response[0].values())[0]
+                            df_master.loc[0, 'System instruction'] = system_instruction_checked_response[0]['cleaned_text']
 
-                        #Check questions
-                        questions_checked_response = GPT_str_json_check(df_master.loc[0, 'Enter your questions for GPT'], gpt_model, check_string_system_instruction)
+                            #Check questions
+                            questions_checked_response = GPT_str_json_check(df_master.loc[0, 'Enter your questions for GPT'], gpt_model, temperature, reasoning_effort, check_string_system_instruction)
     
-                        df_master.loc[0, 'Enter your questions for GPT'] = list(questions_checked_response[0].values())[0]
+                            df_master.loc[0, 'Enter your questions for GPT'] = questions_checked_response[0]['cleaned_text']
                     
                     #Initiate aws s3
                     #s3_resource = boto3.resource('s3',region_name=st.secrets["aws"]["AWS_DEFAULT_REGION"], aws_access_key_id=st.secrets["aws"]["AWS_ACCESS_KEY_ID"], aws_secret_access_key=st.secrets["aws"]["AWS_SECRET_ACCESS_KEY"])
@@ -1827,37 +1975,23 @@ def batch_request_function():
                     #Get a list of all files on s3
                     #bucket = s3_resource.Bucket('lawtodata')
     
-                    #Get all_df_masters
-                    all_df_masters = aws_df_get(s3_resource, 'all_df_masters.csv')
-                    #for obj in bucket.objects.all():
-                        #key = obj.key
-                        #if key == 'all_df_masters.csv':
-                            #body = obj.get()['Body'].read()
-                            #all_df_masters = pd.read_csv(BytesIO(body), index_col=0)
-                            #break
+                    #Append using a conditional S3 write; retry if another writer wins.
+                    aws_df_append_atomic(s3_resource, df_master, 'all_df_masters.csv')
 
-                    #st.write(df_master)
-                    
-                    #Add df_master to all_df_masters 
-                    all_df_masters = pd.concat([all_df_masters, df_master], ignore_index=True)
-    
-                    #Upload all_df_masters to aws
-                    aws_df_put(s3_resource, all_df_masters, 'all_df_masters.csv')
-
-                    #csv_buffer = StringIO()
-                    #all_df_masters.to_csv(csv_buffer)
-                    #s3_resource.Object('lawtodata', 'all_df_masters.csv').put(Body=csv_buffer.getvalue())
-                                           
                     #Send me an email to let me know
-                    send_notification_email(ULTIMATE_RECIPIENT_NAME = st.session_state['df_master'].loc[0, 'Your name'], 
-                                            ULTIMATE_RECIPIENT_EMAIL = st.session_state['df_master'].loc[0, 'Your email address'], 
-                                            jurisdiction_page = st.session_state['df_master'].loc[0, 'jurisdiction_page']
-                                           )
+                    try:
+                        send_notification_email(ULTIMATE_RECIPIENT_NAME = st.session_state['df_master'].loc[0, 'Your name'], 
+                                                ULTIMATE_RECIPIENT_EMAIL = st.session_state['df_master'].loc[0, 'Your email address'], 
+                                                jurisdiction_page = st.session_state['df_master'].loc[0, 'jurisdiction_page']
+                                               )
+
+                    except Exception as notification_error:
+                        print(f'Batch queued, but notification failed ({type(notification_error).__name__}).')
 
                     #Change session states
                     st.session_state['df_master'].loc[0, 'Maximum number of judgments'] = default_judgment_counter_bound                    
                     st.session_state["batch_submitted"] = True
-                    st.session_state["batch_error"] == False
+                    st.session_state["batch_error"] = False
                     st.session_state['error_msg'] = ''
                     
                     st.rerun()
@@ -1876,7 +2010,6 @@ def batch_request_function():
                     st.session_state['error_msg'] = traceback.format_exc()
 
                     st.rerun()
-
 
 
 # %% [markdown]
@@ -1909,7 +2042,7 @@ For example, the question "What's the defendant's age?" should be labelled "0".
 
 #Don't add @st.cache_data
 
-def GPT_questions_label(_questions_json, gpt_model, questions_check_system_instruction):
+def GPT_questions_label(_questions_json, gpt_model, temperature, reasoning_effort, questions_check_system_instruction):
     #'question_json' variable is a json of questions to GPT
     #'jugdment' variable is a judgment_json   
     #Returns a json of checked questions
@@ -1934,22 +2067,15 @@ def GPT_questions_label(_questions_json, gpt_model, questions_check_system_instr
     intro_for_GPT = [{"role": "developer", "content": questions_check_system_instruction}]
     messages_for_GPT = intro_for_GPT + json_direction + question_to_check
 
-    #Decide params based on the kind of model
-
-    if gpt_stats.loc[gpt_model, 'REASONING']:
-
-        temperature = None
-
-    else:
-
-        reasoning_effort = None
-    
     try:
 
-        response = gpt_response(gpt_model = gpt_model, messages_for_GPT = messages_for_GPT)
-        
+        response = gpt_response(gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, messages_for_GPT = messages_for_GPT)
+
         #To obtain a json directly, use below
         labels_dict = json.loads(response.output_text)
+
+        if not isinstance(labels_dict, dict) or (set(labels_dict) != set(q_keys)) or not all(str(label) in ['0', '1', 'unclear'] for label in labels_dict.values()):
+            raise ValueError('Invalid privacy-check labels.')
         
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -1962,12 +2088,8 @@ def GPT_questions_label(_questions_json, gpt_model, questions_check_system_instr
 
     except Exception as error:
         
-        for q_index in q_keys:
-            
-            labels_json.update({q_index: error})
-        
-        return [labels_json, 0, 0]
-
+        #Stop processing rather than return unchecked labels
+        raise RuntimeError('Question or instruction privacy check failed.') from error
 
 
 # %%
@@ -2000,7 +2122,6 @@ def unanswered_questions(unchecked_questions_json, checked_questions_json):
         st.warning(withheld_text)
 
 
-
 # %%
 #Function to replace unchecked questions with checked questions
 def checked_questions_json(questions_json, gpt_labels_output):
@@ -2016,12 +2137,11 @@ def checked_questions_json(questions_json, gpt_labels_output):
     return checked_questions_json
 
 
-
 # %%
 #Check questions for potential privacy infringement
 #Don't add @st.cache_data
 
-def GPT_questions_check(_questions_json_or_string, gpt_model, questions_check_system_instruction):
+def GPT_questions_check(_questions_json_or_string, gpt_model, temperature, reasoning_effort, questions_check_system_instruction):
     #'questions_str' variable is a string of questions to GPT
     #Returns both a string and a json of checked questions, together with costs, and displays any withheld questions
     
@@ -2041,7 +2161,7 @@ def GPT_questions_check(_questions_json_or_string, gpt_model, questions_check_sy
 
         unchecked_questions_json = questions_json.copy()
         
-        labels_output = GPT_questions_label(questions_json, gpt_model, questions_check_system_instruction)
+        labels_output = GPT_questions_label(questions_json, gpt_model, temperature, reasoning_effort, questions_check_system_instruction)
 
         questions_check_output_tokens = labels_output[1]
 
@@ -2075,10 +2195,9 @@ def GPT_questions_check(_questions_json_or_string, gpt_model, questions_check_sy
         print('Questions check failed.')
         print(e)
 
-        #create placeholder input and output tokens
-        questions_check_output_tokens = 0
-        questions_check_input_tokens = 0
-        
+        #Stop processing rather than return unchecked text
+        raise
+
     #Returns a stirng of questions
     questions_string = dict_to_string(questions_json)
 
@@ -2087,7 +2206,6 @@ def GPT_questions_check(_questions_json_or_string, gpt_model, questions_check_sy
             'questions_check_output_tokens': questions_check_output_tokens, 
             'questions_check_input_tokens': questions_check_input_tokens
            }
-
 
 
 # %%
@@ -2122,7 +2240,7 @@ def GPT_instruction_dict(x_list):
 #Check questions for potential privacy infringement
 #Don't add @st.cache_data
 
-def GPT_system_check(_system_instruction, gpt_model, system_instruction_check_system_instruction):
+def GPT_system_check(_system_instruction, gpt_model, temperature, reasoning_effort, system_instruction_check_system_instruction):
     #'system_instruction' variable is the system_instruction given to GPT
     #Returns both a string and a json of checked system_instruction, together with costs, and displays any withheld instructions
     
@@ -2139,7 +2257,7 @@ def GPT_system_check(_system_instruction, gpt_model, system_instruction_check_sy
 
         unchecked_system_instruction_json = system_instruction_json.copy()
         
-        labels_output = GPT_questions_label(system_instruction_json, gpt_model, system_instruction_check_system_instruction)
+        labels_output = GPT_questions_label(system_instruction_json, gpt_model, temperature, reasoning_effort, system_instruction_check_system_instruction)
 
         system_instruction_check_output_tokens = labels_output[1]
 
@@ -2166,16 +2284,14 @@ def GPT_system_check(_system_instruction, gpt_model, system_instruction_check_sy
         print('system_instruction failed.')
         print(e)
 
-        #create placeholder input and output tokens
-        system_instruction_check_output_tokens = 0
-        system_instruction_check_input_tokens = 0
-        
+        #Stop processing rather than return unchecked text
+        raise
+
     #Returns a stirng of questions
     system_instruction_string = dict_to_string(system_instruction_json)
 
     return {'system_instruction_json': system_instruction_json, 
             'system_instruction': system_instruction_string, 
-            'system_instruction': _system_instruction, 
             'system_instruction_check_output_tokens': system_instruction_check_output_tokens, 
             'system_instruction_check_input_tokens': system_instruction_check_input_tokens
            }
@@ -2188,7 +2304,6 @@ def GPT_system_check(_system_instruction, gpt_model, system_instruction_check_sy
 # %%
 #Define GPT answer function for answers in json form, YES TOKENS
 
-@st.cache_data(show_spinner = False)
 def GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction):
     #'question_json' variable is a json of questions to GPT
     #'jugdment' variable is a judgment_json   
@@ -2206,13 +2321,7 @@ def GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, te
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
 
             answers_json_instruction = '\n Return your answer as a JSON object, following this example: ' + json.dumps(answers_json, default = str)
             
@@ -2243,6 +2352,8 @@ def GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, te
         
         #To obtain a json directly
         answers_dict = json.loads(response.output_text)
+        if not isinstance(answers_dict, dict) or not answers_dict:
+            raise ValueError("GPT did not return a non-empty JSON object.")
 
         #Obtain tokens
         response_json = json.loads(response.to_json())
@@ -2254,14 +2365,11 @@ def GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, te
         return [answers_dict, output_tokens, prompt_tokens]
 
     except Exception as error:
-        
-        print('GPT failed to produce answers.')
-        
-        for q_index in q_keys:
-            
-            answers_json.update({q_index: error})
-        
-        return [answers_json, 0, 0]
+        #Never return the example row as real answers.
+        #Do not expose potentially sensitive exception details in the spreadsheet.
+        gpt_error_text = f'GPT failed to produce answers ({type(error).__name__}).'
+        print(gpt_error_text)
+        return [{'Note': gpt_error_text}, 0, 0]
 
 
 # %%
@@ -2270,7 +2378,6 @@ def GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, te
 #The following function DOES NOT check for existence of questions for GPT
     # To so check, active line marked as #*
 
-@st.cache_data(show_spinner = False)
 def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_activation, gpt_model, temperature, reasoning_effort, system_instruction):
     # Variable questions_json refers to the json of questions
     # Variable df_individual refers to each respondent's df
@@ -2286,7 +2393,7 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
     if (int(GPT_activation) > 0) and (check_questions_answers() > 0):
 
         #Check system instruction
-        system_instruction_checked_dict = GPT_system_check(system_instruction, gpt_model, system_instruction_check_system_instruction)
+        system_instruction_checked_dict = GPT_system_check(system_instruction, gpt_model, temperature, reasoning_effort, system_instruction_check_system_instruction)
 
         system_instruction = system_instruction_checked_dict['system_instruction']
 
@@ -2295,7 +2402,7 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
         system_instruction_check_input_tokens = system_instruction_checked_dict['system_instruction_check_input_tokens']
         
         #Check questions
-        questions_checked_dict = GPT_questions_check(questions_json, gpt_model, questions_check_system_instruction)
+        questions_checked_dict = GPT_questions_check(questions_json, gpt_model, temperature, reasoning_effort, questions_check_system_instruction)
 
         questions_json = questions_checked_dict['questions_json']
     
@@ -2322,6 +2429,15 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
     #GPT use counter
     gpt_use_counter = 0
     
+    #Reserve source columns and fields the application writes later.
+    reserved_columns = set(df_individual.columns) | {
+        'Note', 'GPT cost estimate (USD excl GST)', 'GPT time estimate (seconds)',
+        'custom_id', 'GPT submission time',
+        f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+        f"Tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+    }
+    answer_columns = {}
+
     for judgment_index in df_individual.index:
         
         judgment_json = df_individual.to_dict('index')[judgment_index]
@@ -2362,13 +2478,20 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
         #Depending on activation status, apply GPT_json function to each judgment, gives answers as a string containing a dictionary
 
         if ((int(GPT_activation) > 0) and (text_error == False)):
-            GPT_output_list = GPT_json(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
+            GPT_output_list = GPT_json_default_eg(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
             answers_dict = GPT_output_list[0]
+
+            #An unsuccessful extraction has no answers to redact or write.
+            if GPT_output_list[1:] == [0, 0] and set(answers_dict) == {'Note'}:
+                df_individual.loc[judgment_index, 'Note'] = answers_dict['Note']
+                df_individual.loc[judgment_index, 'GPT time estimate (seconds)'] = (datetime.now() - GPT_start_time).total_seconds()
+                #Leave cost unknown, rather than implying a failed request was free.
+                continue
 
             #Check answers for potential policy violation
             if check_questions_answers() > 0:
             
-                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
+                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, temperature, reasoning_effort, answers_check_system_instruction)
 
                 #Get potentially redacted answers and costs
                 answers_dict = GPT_answers_check_output_list[0]
@@ -2382,7 +2505,7 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
 
             #Calculate GPT cost of answering questions
             answers_output_tokens = GPT_output_list[1] + redacted_answers_output_tokens
-            answers_input_tokens  = GPT_output_list[2] + redacted_answers_output_tokens
+            answers_input_tokens  = GPT_output_list[2] + redacted_answers_prompt_tokens
                     
             #Calculate and append GPT finish time and time difference to individual df
             GPT_finish_time = datetime.now()
@@ -2449,15 +2572,8 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
 
             #Append answer to spreadsheet
 
-            answer_header = answer_index
-
-            try:
-            
-                df_individual.loc[judgment_index, answer_header] = answers_dict[answer_index]
-
-            except:
-
-                df_individual.loc[judgment_index, answer_header] = str(answers_dict[answer_index])
+            answer_header = gpt_answer_column(answer_index, reserved_columns, answer_columns)
+            append_gpt_answer(df_individual, judgment_index, answer_header, answers_dict[answer_index])
         
         #Calculate GPT costs
 
@@ -2480,7 +2596,6 @@ def engage_GPT_json_default_eg(questions_json, df_example, df_individual, GPT_ac
 #Define GPT answer function for answers in json form, YES TOKENS
 #For vision
 
-@st.cache_data(show_spinner = False)
 def GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction):
     #'question_json' variable is a json of questions to GPT
 
@@ -2511,7 +2626,7 @@ def GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model
 
     metadata_content = [{"role": "user", "content": ''}]
 
-    metadata_json_raw = judgment_json
+    metadata_json_raw = judgment_json.copy()
 
     for key in ['tokens_raw', 'judgment_b64', 'b64_list']: #'Hyperlink to CommonLII'
         if key in metadata_json_raw.keys():
@@ -2543,13 +2658,7 @@ def GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
 
             answers_json_instruction = '\n Return your answer as a JSON object, following this example: ' + json.dumps(answers_json, default = str)
         
@@ -2583,55 +2692,24 @@ def GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model
         response = gpt_response(gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, messages_for_GPT = messages_for_GPT)
                                         
         answers_dict = json.loads(response.output_text)
+        if not isinstance(answers_dict, dict) or not answers_dict:
+            raise ValueError("GPT did not return a non-empty JSON object.")
         
         #Obtain tokens
+        response_json = json.loads(response.to_json())
+
         output_tokens = response_json['usage']['output_tokens']
         
         prompt_tokens = response_json['usage']['input_tokens']
         
-        #return [answers_dict, output_tokens, prompt_tokens]
-
-        #Check answers
-
-        if check_questions_answers() > 0:
-            
-            try:
-                redacted_output = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
-        
-                redacted_answers_dict = redacted_output[0]
-        
-                redacted_answers_output_tokens = redacted_output[1]
-        
-                redacted_answers_prompt_tokens = redacted_output[2]
-        
-                return [redacted_answers_dict, output_tokens + redacted_answers_output_tokens, prompt_tokens + redacted_answers_prompt_tokens]
-
-                print('Answers checked.')
-                
-            except Exception as e:
-    
-                print('Answers check failed.')
-    
-                print(e)
-    
-                return [answers_dict, output_tokens, prompt_tokens]
-
-        else:
-
-            print('Answers not checked.')
-            
-            return [answers_dict, output_tokens, prompt_tokens]
+        return [answers_dict, output_tokens, prompt_tokens]
 
     except Exception as error:
-        
-        print('GPT failed to produce answers.')
-        
-        for q_index in q_keys:
-            
-            answers_json.update({q_index: error})
-        
-        return [answers_json, 0, 0]
-
+        #Never return the example row as real answers.
+        #Do not expose potentially sensitive exception details in the spreadsheet.
+        gpt_error_text = f'GPT failed to produce answers ({type(error).__name__}).'
+        print(gpt_error_text)
+        return [{'Note': gpt_error_text}, 0, 0]
 
 
 # %%
@@ -2641,7 +2719,6 @@ def GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model
 #The following function DOES NOT check for existence of questions for GPT
     # To so check, active line marked as #*
 
-@st.cache_data(show_spinner = False)
 def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GPT_activation, gpt_model, temperature, reasoning_effort, system_instruction):
     # Variable questions_json refers to the json of questions
     # Variable df_individual refers to each respondent's df
@@ -2656,7 +2733,7 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
     if (int(GPT_activation) > 0) and (check_questions_answers() > 0):
 
         #Check system instruction
-        system_instruction_checked_dict = GPT_system_check(system_instruction, gpt_model, system_instruction_check_system_instruction)
+        system_instruction_checked_dict = GPT_system_check(system_instruction, gpt_model, temperature, reasoning_effort, system_instruction_check_system_instruction)
 
         system_instruction = system_instruction_checked_dict['system_instruction']
 
@@ -2665,7 +2742,7 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
         system_instruction_check_input_tokens = system_instruction_checked_dict['system_instruction_check_input_tokens']
         
         #Check questions
-        questions_checked_dict = GPT_questions_check(questions_json, gpt_model, questions_check_system_instruction)
+        questions_checked_dict = GPT_questions_check(questions_json, gpt_model, temperature, reasoning_effort, questions_check_system_instruction)
 
         questions_json = questions_checked_dict['questions_json']
     
@@ -2692,6 +2769,15 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
     #GPT use counter
     gpt_use_counter = 0
     
+    #Reserve source columns and fields the application writes later.
+    reserved_columns = set(df_individual.columns) | {
+        'Note', 'GPT cost estimate (USD excl GST)', 'GPT time estimate (seconds)',
+        'custom_id', 'GPT submission time',
+        f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+        f"Tokens (up to {tokens_cap(gpt_model)} given to GPT)",
+    }
+    answer_columns = {}
+
     for judgment_index in df_individual.index:
         
         judgment_json = df_individual.to_dict('index')[judgment_index]
@@ -2720,12 +2806,19 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
         #Depending on activation status, apply GPT_json function to each judgment, gives answers as a string containing a dictionary
 
         if ((int(GPT_activation) > 0) and (text_error == False)):
-            GPT_output_list = GPT_b64_json(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
+            GPT_output_list = GPT_b64_json_default_eg(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction) #Gives [answers as a JSON, output tokens, input tokens]
             answers_dict = GPT_output_list[0]
+
+            #An unsuccessful extraction has no answers to redact or write.
+            if GPT_output_list[1:] == [0, 0] and set(answers_dict) == {'Note'}:
+                df_individual.loc[judgment_index, 'Note'] = answers_dict['Note']
+                df_individual.loc[judgment_index, 'GPT time estimate (seconds)'] = (datetime.now() - GPT_start_time).total_seconds()
+                #Leave cost unknown, rather than implying a failed request was free.
+                continue
 
             if check_questions_answers() > 0:
             
-                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, answers_check_system_instruction)
+                GPT_answers_check_output_list = GPT_answers_check(answers_dict, gpt_model, temperature, reasoning_effort, answers_check_system_instruction)
 
                 #Get potentially redacted answers and costs
                 answers_dict = GPT_answers_check_output_list[0]
@@ -2739,7 +2832,7 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
 
             #Calculate GPT cost of answering questions
             answers_output_tokens = GPT_output_list[1] + redacted_answers_output_tokens
-            answers_input_tokens  = GPT_output_list[2] + redacted_answers_output_tokens
+            answers_input_tokens  = GPT_output_list[2] + redacted_answers_prompt_tokens
                     
             #Calculate and append GPT finish time and time difference to individual df
             GPT_finish_time = datetime.now()
@@ -2778,7 +2871,7 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
 
             metadata_tokens = 0
             
-            metadata_json_for_counting = judgment_json
+            metadata_json_for_counting = judgment_json.copy()
 
             for key in ['tokens_raw', 'judgment_b64', 'b64_list']: #['Hyperlink to CommonLII', 'judgment', 'tokens_raw']:
                 if key in metadata_json_for_counting.keys():
@@ -2812,15 +2905,8 @@ def engage_GPT_b64_json_default_eg(questions_json, df_example, df_individual, GP
 
             #Append answer to spreadsheet
 
-            answer_header = answer_index
-
-            try:
-            
-                df_individual.loc[judgment_index, answer_header] = answers_dict[answer_index]
-
-            except:
-
-                df_individual.loc[judgment_index, answer_header] = str(answers_dict[answer_index])
+            answer_header = gpt_answer_column(answer_index, reserved_columns, answer_columns)
+            append_gpt_answer(df_individual, judgment_index, answer_header, answers_dict[answer_index])
                 
         #Calculate GPT costs
 
@@ -2862,7 +2948,7 @@ def gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json
         #The following is for Response API
         image_content_value = [{"type": "input_text", "text": "Based on the following images:"}]
         
-        for key in ['judgment', 'b64_list']:
+        for key in ['judgment_b64', 'b64_list']:
             if key in judgment_json.keys():
                 for image_b64 in judgment_json[key]:
                     
@@ -2875,6 +2961,9 @@ def gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json
                     
                 break
         
+        if len(image_content_value) == 1:
+            raise ValueError("No images available for batch request.")
+
         image_content = [{"role": "user", 
                           "content": image_content_value
                          }
@@ -2893,13 +2982,7 @@ def gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json
 
         try:
             
-            if isinstance(df_example, str):
-                
-                answers_json = json.loads(df_example)
-
-            if isinstance(df_example, dict):
-                
-                answers_json = df_example
+            answers_json = parse_example_row(df_example)
         
             answers_json_instruction = '\n Return your answer as a JSON object, following this example: ' + json.dumps(answers_json, default = str)
         
@@ -2927,20 +3010,13 @@ def gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json
     #Format for one line in batch input file is
     #{"custom_id": "request-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo-0125", "messages": [{"role": "system", "content": "You are a helpful assistant."},{"role": "user", "content": "Hello world!"}],"max_tokens": 1000}}
 
-    if gpt_stats.loc[gpt_model, 'REASONING']:
-
-        temperature = None
-
-    else:
-
-        reasoning_effort = None
+    params = gpt_compatible_params(gpt_model, temperature, reasoning_effort)
 
     body = {"model": gpt_model, 
         "instructions" : None,
         "input" : messages_for_GPT,
         "text" : {"format": { "type": "json_object" }},
-        "reasoning" : {"effort": reasoning_effort},
-        "temperature" : temperature,
+        **params,
         "max_output_tokens" : max_output(gpt_model, messages_for_GPT),
         "store" : False
         }
@@ -2954,7 +3030,6 @@ def gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json
              }
 
     return {"custom_id": custom_id, "oneline": oneline}
-
 
 
 # %%
@@ -2993,7 +3068,13 @@ def gpt_batch_input_default_eg(questions_json, df_example, df_individual, GPT_ac
                 break
         
         #Calculate and append number of tokens of judgment, regardless of whether given to GPT
-        judgment_tokens = num_tokens_from_string(str(judgment_json), "cl100k_base")
+        judgment_for_counting = judgment_json.copy()
+        image_tokens = 0
+        for image_key in ['judgment_b64', 'b64_list']:
+            images = judgment_for_counting.pop(image_key, [])
+            if isinstance(images, (list, tuple)):
+                image_tokens += sum(calculate_image_token_cost(image) for image in images)
+        judgment_tokens = num_tokens_from_string(str(judgment_for_counting), "cl100k_base") + image_tokens
         df_individual.loc[judgment_index, f"File length in tokens (up to {tokens_cap(gpt_model)} given to GPT)"] = judgment_tokens       
 
         #Indicate whether judgment truncated
@@ -3011,7 +3092,11 @@ def gpt_batch_input_default_eg(questions_json, df_example, df_individual, GPT_ac
         #Depending on activation status, apply GPT_json function to each judgment, gives answers as a string containing a dictionary
         if ((int(GPT_activation) > 0) and (text_error == False)):
 
-            get_id_oneline = gpt_batch_input_id_line(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction)
+            try:
+                get_id_oneline = gpt_batch_input_id_line_default_eg(questions_json, df_example, judgment_json, gpt_model, temperature, reasoning_effort, system_instruction)
+            except ContextWindowError:
+                df_individual.loc[judgment_index, 'Note'] = 'Not sent to GPT: estimated input fills or exceeds the model context window.'
+                continue
             
             df_individual.loc[judgment_index, 'custom_id'] = get_id_oneline['custom_id']
 
@@ -3033,8 +3118,11 @@ def gpt_batch_input_default_eg(questions_json, df_example, df_individual, GPT_ac
     #The following steps are based on
     #https://stackoverflow.com/questions/51775175/pandas-dataframe-to-jsonl-json-lines-conversion
     #https://github.com/openai/openai-python/tree/main#file-uploads
-        #Replace 'client.' with 'openai.'
+        #Use a request-scoped OpenAI client.
         #Need to convert jsonl_for_batching to bytes mode, see https://www.datacamp.com/tutorial/string-to-bytes-conversion
+
+    if not batch_input_list:
+        raise ValueError("No valid cases/files to submit to GPT batch.")
 
     df_jsonl = pd.DataFrame(batch_input_list)
 
@@ -3042,14 +3130,15 @@ def gpt_batch_input_default_eg(questions_json, df_example, df_individual, GPT_ac
 
     #print(f"jsonl_for_batching == {jsonl_for_batching}")
     
-    batch_input_file = openai.files.create(
+    client = get_openai_client()
+    batch_input_file = client.files.create(
         file = jsonl_for_batching.encode(encoding="utf-8"),
         purpose="batch"
     )
 
     batch_input_file_id = batch_input_file.id
     
-    batch_record = openai.batches.create(
+    batch_record = client.batches.create(
         input_file_id=batch_input_file_id,
         endpoint = "/v1/responses",
         completion_window="24h", 
@@ -3110,7 +3199,7 @@ def batch_request_function_default_eg():
 
                 st.write('Please enter a valid CourtListener API token. You can sign up for one [here](https://www.courtlistener.com/sign-in/).')
 
-                batch_token_entry = st.text_input(label = 'Your CourtListener API token (mandatory)', value = st.session_state['df_master'].loc[0, 'CourtListener API token'])
+                batch_token_entry = st.text_input(label = 'Your CourtListener API token (mandatory)', type='password', value = st.session_state['df_master'].loc[0, 'CourtListener API token'])
 
                 if st.button(label = 'CONFIRM your CourtListener API token', disabled = bool(st.session_state.batch_submitted)):
                     
@@ -3178,7 +3267,7 @@ def batch_request_function_default_eg():
                         st.session_state['df_master'].loc[0, 'Maximum number of judgments'] = st.session_state["judgment_counter_max"]
 
                     #Check questions for potential privacy violation
-                    openai.api_key = API_key
+                    #Pass the selected key only to the privacy-check calls below.
 
                     #if df_master.loc[0, 'Use flagship version of GPT'] == True:
                         #gpt_model = flagship_model
@@ -3187,18 +3276,23 @@ def batch_request_function_default_eg():
 
                     gpt_model = df_master.loc[0, 'gpt_model']
                     
-                    #Check system instruction and questions for privacy violation
-                    if check_questions_answers() > 0:
+                    with use_openai_api_key(API_key):
+                        #Check system instruction and questions for privacy violation
+                        if check_questions_answers() > 0:
 
-                        #Check system instruction
-                        system_instruction_checked_dict = GPT_system_check(df_master.loc[0, 'System instruction'], gpt_model, system_instruction_check_system_instruction)
+                            temperature = df_master.loc[0, 'temperature']
+
+                            reasoning_effort = df_master.loc[0, 'reasoning_effort']
+
+                            #Check system instruction
+                            system_instruction_checked_dict = GPT_system_check(df_master.loc[0, 'System instruction'], gpt_model, temperature, reasoning_effort, system_instruction_check_system_instruction)
                 
-                        df_master.loc[0, 'System instruction'] = system_instruction_checked_dict['system_instruction']
+                            df_master.loc[0, 'System instruction'] = system_instruction_checked_dict['system_instruction']
 
-                        #Check questions
-                        questions_checked_dict = GPT_questions_check(df_master.loc[0, 'Enter your questions for GPT'], gpt_model, questions_check_system_instruction)
+                            #Check questions
+                            questions_checked_dict = GPT_questions_check(df_master.loc[0, 'Enter your questions for GPT'], gpt_model, temperature, reasoning_effort, questions_check_system_instruction)
     
-                        df_master.loc[0, 'Enter your questions for GPT'] = questions_checked_dict['questions_string']
+                            df_master.loc[0, 'Enter your questions for GPT'] = questions_checked_dict['questions_string']
                     
                     #Initiate aws s3
                     #s3_resource = boto3.resource('s3',region_name=st.secrets["aws"]["AWS_DEFAULT_REGION"], aws_access_key_id=st.secrets["aws"]["AWS_ACCESS_KEY_ID"], aws_secret_access_key=st.secrets["aws"]["AWS_SECRET_ACCESS_KEY"])
@@ -3208,37 +3302,23 @@ def batch_request_function_default_eg():
                     #Get a list of all files on s3
                     #bucket = s3_resource.Bucket('lawtodata')
     
-                    #Get all_df_masters
-                    all_df_masters = aws_df_get(s3_resource, 'all_df_masters.csv')
-                    #for obj in bucket.objects.all():
-                        #key = obj.key
-                        #if key == 'all_df_masters.csv':
-                            #body = obj.get()['Body'].read()
-                            #all_df_masters = pd.read_csv(BytesIO(body), index_col=0)
-                            #break
+                    #Append using a conditional S3 write; retry if another writer wins.
+                    aws_df_append_atomic(s3_resource, df_master, 'all_df_masters.csv')
 
-                    #st.write(df_master)
-                    
-                    #Add df_master to all_df_masters 
-                    all_df_masters = pd.concat([all_df_masters, df_master], ignore_index=True)
-    
-                    #Upload all_df_masters to aws
-                    aws_df_put(s3_resource, all_df_masters, 'all_df_masters.csv')
-
-                    #csv_buffer = StringIO()
-                    #all_df_masters.to_csv(csv_buffer)
-                    #s3_resource.Object('lawtodata', 'all_df_masters.csv').put(Body=csv_buffer.getvalue())
-                                           
                     #Send me an email to let me know
-                    send_notification_email(ULTIMATE_RECIPIENT_NAME = st.session_state['df_master'].loc[0, 'Your name'], 
-                                            ULTIMATE_RECIPIENT_EMAIL = st.session_state['df_master'].loc[0, 'Your email address'], 
-                                            jurisdiction_page = st.session_state['df_master'].loc[0, 'jurisdiction_page']
-                                           )
+                    try:
+                        send_notification_email(ULTIMATE_RECIPIENT_NAME = st.session_state['df_master'].loc[0, 'Your name'], 
+                                                ULTIMATE_RECIPIENT_EMAIL = st.session_state['df_master'].loc[0, 'Your email address'], 
+                                                jurisdiction_page = st.session_state['df_master'].loc[0, 'jurisdiction_page']
+                                               )
+
+                    except Exception as notification_error:
+                        print(f'Batch queued, but notification failed ({type(notification_error).__name__}).')
 
                     #Change session states
                     st.session_state['df_master'].loc[0, 'Maximum number of judgments'] = default_judgment_counter_bound                    
                     st.session_state["batch_submitted"] = True
-                    st.session_state["batch_error"] == False
+                    st.session_state["batch_error"] = False
                     st.session_state['error_msg'] = ''
                     
                     st.rerun()
@@ -3257,7 +3337,6 @@ def batch_request_function_default_eg():
                     st.session_state['error_msg'] = traceback.format_exc()
 
                     st.rerun()
-
 
 
 # %% [markdown]
@@ -3366,10 +3445,10 @@ def gpt_run(jurisdiction_page, df_master):
                 
         run = copy.copy(ukpo_run)
     
-    df_individual = run(df_master)
+    with use_openai_api_key(api_key_from_master(df_master)):
+        df_individual = run(df_master)
 
     return df_individual
-
 
 
 # %% [markdown]
@@ -3428,10 +3507,9 @@ def gpt_batch_input_submit(jurisdiction_page, df_master):
 
         batch = copy.copy(ca_batch)
     
-    batch_record_df_individual = batch(df_master)
+    with use_openai_api_key(api_key_from_master(df_master)):
+        batch_record_df_individual = batch(df_master)
     
     return batch_record_df_individual
 
-
 # %%
-

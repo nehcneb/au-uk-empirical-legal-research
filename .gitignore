@@ -1,3 +1,11 @@
 __pycache__/
 .ipynb_checkpoints/
 *.ipynb
+
+# Local credentials and environment files
+.streamlit/secrets.toml
+.env
+
+# Python bytecode and macOS metadata
+*.pyc
+.DS_Store

@@ -37,6 +37,7 @@ import io
 import math
 from math import ceil
 import traceback
+from uuid import uuid4
 
 #Conversion to text
 import pymupdf
@@ -57,7 +58,6 @@ from streamlit.components.v1 import html
 from streamlit_extras.stylable_container import stylable_container
 
 #OpenAI
-import openai
 import tiktoken
 
 #aws
@@ -77,6 +77,8 @@ from pyxlsb import open_workbook as open_xlsb
 from functions.common_functions import own_account_allowed, pop_judgment, convert_df_to_json, convert_df_to_csv, convert_df_to_excel, str_to_int, str_to_int_page, save_input, send_notification_email, get_aws_s3, aws_df_get, aws_df_put
 #Import variables
 from functions.common_functions import today_in_nums, errors_list, scraper_pause_mean, default_judgment_counter_bound, default_page_bound, truncation_note, spinner_text, search_error_display
+from functions.common_functions import check_questions_answers, claim_own_submission, update_own_submission
+
 
 
 # %%
@@ -153,7 +155,7 @@ def normalise_page_bound(page_bound, document_length):
 
 
 # %%
-# @st.cache_data(show_spinner=False)
+#@st.cache_data(show_spinner=False)
 def doc_to_text(uploaded_doc, language, page_bound):
     """
     Convert an uploaded document into document metadata and page-level text.
@@ -182,7 +184,7 @@ def doc_to_text(uploaded_doc, language, page_bound):
         "File name": "",
         "Language choice": language,
         "Page length": 0,
-        "extracted_text": "[]",
+        "extracted_text": "",
     }
 
     doc = None
@@ -272,7 +274,8 @@ def doc_to_text(uploaded_doc, language, page_bound):
 
         # repr() converts the list of dictionaries into a string using
         # Python-style single quotes, matching the requested format.
-        file_triple["extracted_text"] = repr(page_records)
+        file_triple["extracted_text"] = (repr(page_records)
+                                         if any(p["text"].strip() for p in page_records) else "")
 
     except Exception as error:
         print(
@@ -281,8 +284,8 @@ def doc_to_text(uploaded_doc, language, page_bound):
         )
         print(error)
 
-        # Preserve a consistent return type and data structure on failure
-        file_triple["extracted_text"] = "[]"
+        #Return empty text so GPT skips the failed file
+        file_triple["extracted_text"] = ""
 
     finally:
         # Ensure the PyMuPDF document is closed even if extraction fails
@@ -294,7 +297,7 @@ def doc_to_text(uploaded_doc, language, page_bound):
 
 
 # %%
-# @st.cache_data(show_spinner=False)
+#@st.cache_data(show_spinner=False)
 def image_to_text(uploaded_image, language, page_bound):
     """
     Extract page-level text from an uploaded image or image-based PDF.
@@ -325,7 +328,7 @@ def image_to_text(uploaded_image, language, page_bound):
         "File name": "",
         "Language choice": language,
         "Page length": 0,
-        "extracted_text": "[]",
+        "extracted_text": "",
     }
 
     images = []
@@ -450,7 +453,8 @@ def image_to_text(uploaded_image, language, page_bound):
 
         # Convert the list of dictionaries into a Python-style string.
         # repr() uses single quotes, matching the requested format.
-        file_triple["extracted_text"] = repr(page_records)
+        file_triple["extracted_text"] = (repr(page_records)
+                                         if any(p["text"].strip() for p in page_records) else "")
 
     except Exception as error:
         print(
@@ -459,8 +463,8 @@ def image_to_text(uploaded_image, language, page_bound):
         )
         print(error)
 
-        # Maintain a consistent return type if processing fails
-        file_triple["extracted_text"] = "[]"
+        #Return empty text so GPT skips the failed file
+        file_triple["extracted_text"] = ""
 
     finally:
         # Release all PIL image resources
@@ -482,6 +486,8 @@ def image_to_text(uploaded_image, language, page_bound):
 from functions.gpt_functions import GPT_label_dict, is_api_key_valid, gpt_input_cost, gpt_output_cost, tokens_cap, max_output, num_tokens_from_string, gpt_batch_input, engage_GPT_json, GPT_questions_check
 #Import variables
 from functions.gpt_functions import questions_check_system_instruction, basic_model#, flagship_model
+from functions.gpt_functions import api_key_from_master, use_openai_api_key, GPT_str_json_check, check_string_system_instruction
+
 
 
 # %%
@@ -496,7 +502,7 @@ If you cannot answer the questions based on the file, do not make up information
 # %%
 #Obtain GPT output
 
-@st.cache_data(show_spinner = False, ttl=300)
+#GPT results and batch side effects must not be cached.
 def run_own(df_master, uploaded_docs, uploaded_images):
     df_master = df_master.fillna('')
 
@@ -578,7 +584,7 @@ from functions.gpt_functions import get_image_dims, calculate_image_token_cost, 
 
 
 # %%
-# @st.cache_data(show_spinner=False)
+#@st.cache_data(show_spinner=False)
 def image_to_b64_own(uploaded_image, language, page_bound):
     """
     Convert an uploaded image or PDF into a list of base64 data URLs.
@@ -620,6 +626,8 @@ def image_to_b64_own(uploaded_image, language, page_bound):
 
         # Read uploaded file bytes
         bytes_data = uploaded_image.read()
+        if not bytes_data:
+            raise ValueError("Uploaded image contains no readable bytes.")
 
         if extension == 'pdf':
             # Convert PDF pages to PIL images
@@ -700,7 +708,7 @@ def image_to_b64_own(uploaded_image, language, page_bound):
 # %%
 #For vision
 
-@st.cache_data(show_spinner = False, ttl=300)
+#GPT results and batch side effects must not be cached.
 def batch_b64_own(df_master, uploaded_images):
 
     df_master = df_master.fillna('')
@@ -777,7 +785,7 @@ def batch_b64_own(df_master, uploaded_images):
 # %%
 #For vision
 
-@st.cache_data(show_spinner = False, ttl=300)
+#GPT results and batch side effects must not be cached.
 def run_b64_own(df_master, uploaded_images):
 
     df_master = df_master.fillna('')
@@ -855,8 +863,8 @@ def run_b64_own(df_master, uploaded_images):
 # %%
 #Batch get GPT output
 
-@st.cache_data(show_spinner = False, ttl=300)
-def batch_own(df_master, uploaded_docs, uploaded_images):
+#GPT results and batch side effects must not be cached.
+def prepare_own_batch(df_master, uploaded_docs, uploaded_images):
     df_master = df_master.fillna('')
 
     #Apply split and format functions for headnotes choice, court choice and GPT questions
@@ -911,6 +919,18 @@ def batch_own(df_master, uploaded_docs, uploaded_images):
     
     df_individual = pd.read_json(json_individual)
 
+    #Reject empty/failed inputs before attempting a billable batch submission.
+    text_col = 'b64_list' if bool(df_master.loc[0, 'b64_enabled']) else 'extracted_text'
+    if text_col not in df_individual or not df_individual[text_col].map(
+        lambda value: isinstance(value, (str, list)) and len(value) > 0
+    ).any():
+        raise ValueError('No readable files or images to submit.')
+    if int(df_master.loc[0, 'Use GPT']) <= 0:
+        raise ValueError('GPT must be activated for batch submission.')
+    return df_master, df_individual
+
+
+def submit_prepared_own_batch(df_master, df_individual):
     #GPT model
 
     #if df_master.loc[0, 'Use flagship version of GPT'] == True:
@@ -936,11 +956,20 @@ def batch_own(df_master, uploaded_docs, uploaded_images):
     batch_record_df_individual = gpt_batch_input(questions_json = questions_json, df_example = df_master.loc[0, 'Example'], df_individual = df_individual, GPT_activation = GPT_activation, gpt_model = gpt_model, temperature = temperature, reasoning_effort = reasoning_effort, system_instruction = system_instruction)
 
     #Remove before text before saving to aws
-    if (pop_judgment() > 0) and ('extracted_text' in df_individual.columns):
-        df_individual.pop('extracted_text')
+    #Never save base64 payloads; honour the existing text-retention setting.
+    result_df = batch_record_df_individual['df_individual']
+    for col in ['b64_list', 'judgment_b64'] + (['extracted_text'] if pop_judgment() > 0 else []):
+        if col in result_df.columns:
+            result_df.pop(col)
 
     return batch_record_df_individual
-    
+
+
+#Retain the original public function and parameters.
+def batch_own(df_master, uploaded_docs, uploaded_images):
+    prepared_master, df_individual = prepare_own_batch(df_master, uploaded_docs, uploaded_images)
+    return submit_prepared_own_batch(prepared_master, df_individual)
+
 
 
 # %%
@@ -948,168 +977,130 @@ def batch_own(df_master, uploaded_docs, uploaded_images):
 
 @st.dialog("Requesting data")
 def own_batch_request_function(df_master, uploaded_docs, uploaded_images):
-     
-    if ((st.session_state['df_master'].loc[0, 'Use own account'] == True) and (st.session_state['df_master'].loc[0, 'Use GPT'] == True)):
-                            
-        if is_api_key_valid(st.session_state.df_master.loc[0, 'Your GPT API key']) == False:
-            st.error('Your API key is not valid.')
-            
-            st.session_state["batch_ready_for_submission"] = False
+    #Do not repeat a successful or potentially accepted submission on a dialog rerun.
+    if st.session_state.get('batch_submitted', False):
+        st.info('Your request has already been submitted.')
+        return
+    if st.session_state.get('own_submission_review'):
+        st.error('A previous submission requires manual review before retrying. Please contact the developer with reference ' + st.session_state['own_submission_review'] + '.')
+        return
 
-            st.stop()
+    df_master = df_master.copy(deep=True).reset_index(drop=True)
+    if not bool(df_master.loc[0, 'Use GPT']):
+        st.warning("You must tick 'Use GPT'.")
+        return
+    try:
+        request_api_key = api_key_from_master(df_master)
+        if not isinstance(request_api_key, str) or not request_api_key.strip():
+            raise ValueError('Missing API key.')
+        own_account = str(df_master.loc[0, 'Use own account']).strip().lower() in ('true', '1', '1.0')
+        if own_account and not is_api_key_valid(request_api_key):
+            raise ValueError('Invalid API key.')
+    except Exception:
+        st.session_state['batch_ready_for_submission'] = False
+        st.error('Your API key or account setting is not valid.')
+        return
 
-        else:
-            
-            st.session_state["batch_ready_for_submission"] = True
-    else:
-        st.session_state["batch_ready_for_submission"] = True
+    #Check if valid email address entered; copy confirmed value into the actual submission.
+    email = str(st.session_state.df_master.loc[0, 'Your email address']).strip()
+    if '@' not in email:
+        st.session_state['batch_ready_for_submission'] = False
+        st.write('Please enter a valid email address to receive your requested data.')
+        email = st.text_input(label='Your email address (mandatory)', value=email).strip()
+        if not st.button(label='CONFIRM your email address'):
+            return
+        if '@' not in email:
+            st.error('You must enter a valid email address to receive your requested data.')
+            return
+        st.session_state.df_master.loc[0, 'Your email address'] = email
+    df_master.loc[0, 'Your email address'] = email
+    st.session_state['batch_ready_for_submission'] = True
 
-    
-    #Check if valid email address entered
-    if '@' not in st.session_state['df_master'].loc[0, 'Your email address']:
-        
-        st.session_state["batch_ready_for_submission"] = False
+    with st.spinner(spinner_text):
+        submission_id = str(uuid4())
+        claim_attempted = False
+        claimed = False
+        try:
+            jurisdiction_page = st.session_state.jurisdiction_page
+            df_master['jurisdiction_page'] = jurisdiction_page
+            df_master['submission_time'] = str(datetime.now())
+            df_master['submission_id'] = submission_id
+            df_master['status'] = 'submitting'
+            df_master['batch_id'] = ''
+            df_master['input_file_id'] = ''
+            df_master['output_file_id'] = ''
+            df_master['sent_to_user'] = ''
+            df_master['worker_error'] = ''
+            if not own_account:
+                #Apply the service limit to the DataFrame actually being processed.
+                df_master.loc[0, 'Maximum number of files'] = min(
+                    int(df_master.loc[0, 'Maximum number of files']),
+                    int(st.session_state['judgment_counter_max']))
+                df_master.loc[0, 'Your GPT API key'] = ''
 
-        st.write('Please enter a valid email address to receive your request data.')
-        
-        batch_email_entry = st.text_input(label = "Your email address (mandatory)", value =  st.session_state['df_master'].loc[0, 'Your email address'])
+            gpt_model = df_master.loc[0, 'gpt_model']
+            temperature = df_master.loc[0, 'temperature']
+            reasoning_effort = df_master.loc[0, 'reasoning_effort']
 
-        if st.button(label = 'CONFIRM your email address', disabled = bool(st.session_state.batch_submitted)):
-            
-            st.session_state['df_master'].loc[0, 'Your email address'] = batch_email_entry
-
-            if '@' not in st.session_state['df_master'].loc[0, 'Your email address']:
-            
-                st.error('You must enter a valid email address to receive your request data.')
-                st.stop()
-            else:
-                st.session_state["batch_ready_for_submission"] = True
-
-    if st.session_state["batch_ready_for_submission"] == True:
-    
-        with st.spinner(spinner_text):
-            
-            try:
-
-                #Update df_master
-                jurisdiction_page = st.session_state.jurisdiction_page
-
-                df_master['jurisdiction_page'] = jurisdiction_page
-                
-                df_master['submission_time'] = str(datetime.now())
-
-                #Activate user's own key or mine
-                if st.session_state['df_master'].loc[0, 'Use own account'] == True:
-                    
-                    API_key = st.session_state.df_master.loc[0, 'Your GPT API key']
-    
-                else:
-                    
-                    #API_key = st.secrets["openai"]["gpt_api_key"]
-                    
-                    from functions.common_functions import API_key
-                    
-                    #Must keep the following to ensure that if not using own account, then judgment_counter_max is applied
-                    st.session_state['df_master'].loc[0, 'Maximum number of files'] = st.session_state["judgment_counter_max"]
-
-                #Check questions for potential privacy violation
-                openai.api_key = API_key
-
-                #if df_master.loc[0, 'Use flagship version of GPT'] == True:
-                    #gpt_model = flagship_model
-                #else:        
-                    #gpt_model = basic_model
-
-                gpt_model = df_master.loc[0, 'gpt_model']
-                
-                questions_checked_dict = GPT_questions_check(df_master.loc[0, 'Enter your questions for GPT'], gpt_model, questions_check_system_instruction)
-
-                #Use checked questions
-                df_master.loc[0, 'Enter your questions for GPT'] = questions_checked_dict['questions_string']
-                
-                #Get batch_record, df_individual as a list
-                batch_record_df_individual = batch_own(df_master, uploaded_docs, uploaded_images)
-
-                #print(f"batch_record_df_individual == {batch_record_df_individual}")
-                
-                df_individual = batch_record_df_individual['df_individual']
-                
-                batch_dict = batch_record_df_individual['batch_record'].to_dict()
-                
-                batch_id = batch_dict['id']
-                input_file_id = batch_dict['input_file_id']
-                status = batch_dict['status']
-        
-                #Add batch_record to df_master
-                df_master['batch_id'] = batch_id
-                df_master['input_file_id'] = input_file_id
-                df_master['status'] = status
-
-                #print(f"df_master == {df_master}")
-                
-                #Initiate aws s3
+            with use_openai_api_key(request_api_key):
+                #Check both system instruction and questions, as in the revised GPT page.
+                if check_questions_answers() > 0:
+                    for col in ['System instruction', 'Enter your questions for GPT']:
+                        checked = GPT_str_json_check(df_master.loc[0, col], gpt_model,
+                                                     temperature, reasoning_effort,
+                                                     check_string_system_instruction)
+                        df_master.loc[0, col] = checked[0]['cleaned_text']
+                prepared_master, df_individual = prepare_own_batch(df_master, uploaded_docs, uploaded_images)
                 s3_resource = get_aws_s3()
-                #Get a list of all files on s3
-                #bucket = s3_resource.Bucket('lawtodata')
+                #Persist claim before any potentially billable batch creation.
+                claim_attempted = True
+                st.session_state['own_submission_review'] = submission_id
+                claim_own_submission(s3_resource, df_master)
+                claimed = True
+                result = submit_prepared_own_batch(prepared_master, df_individual)
 
-                #Upload df_individual onto AWS
-                aws_df_put(s3_resource, df_individual, f'{batch_id}.csv')
+            batch_record = result['batch_record']
+            batch_id = batch_record.id
+            #Keep identifiers even if uploading the source spreadsheet fails.
+            update_own_submission(s3_resource, submission_id, batch_id=batch_id,
+                                  input_file_id=batch_record.input_file_id,
+                                  gpt_batch_status=batch_record.status)
+            aws_df_put(s3_resource, result['df_individual'], f'{batch_id}.csv')
+            #The worker must not pick up the batch before the source CSV exists.
+            update_own_submission(s3_resource, submission_id, status='validating', worker_error='')
 
-                #csv_buffer = StringIO()
-                #df_individual.to_csv(csv_buffer)
-                #s3_resource.Object('lawtodata', f'{batch_id}.csv').put(Body=csv_buffer.getvalue())
-                                    
-                #Get all_df_masters
+        except Exception as error:
+            #An interrupted batch create or S3 write may have succeeded remotely.
+            #Do not submit again automatically; retain the claim and credentials for review.
+            message = f'OWN submission failed ({type(error).__name__}).'
+            if claim_attempted:
+                message += f' Manual review required before retrying. Reference: {submission_id}.'
+                if claimed:
+                    try:
+                        update_own_submission(s3_resource, submission_id, status='submission_review', worker_error=message)
+                    except Exception as update_error:
+                        print(f'Could not update claimed submission ({type(update_error).__name__}).')
+            print(message)
+            st.session_state['df_master'].loc[0, 'Maximum number of files'] = default_judgment_counter_bound
+            st.session_state['batch_submitted'] = False
+            st.session_state['batch_error'] = True
+            st.session_state['error_msg'] = message
+            st.error(message)
+            return
 
-                all_df_masters = aws_df_get(s3_resource, 'all_df_masters.csv')
-                
-                #for obj in bucket.objects.all():
-                    #key = obj.key
-                    #if key == 'all_df_masters.csv':
-                        #body = obj.get()['Body'].read()
-                        #all_df_masters = pd.read_csv(BytesIO(body), index_col=0)
-                        #break
+        #Notification is separate: failure must not undo a successful submission.
+        try:
+            send_notification_email(ULTIMATE_RECIPIENT_NAME=df_master.loc[0, 'Your name'],
+                                    ULTIMATE_RECIPIENT_EMAIL=email,
+                                    jurisdiction_page=jurisdiction_page)
+        except Exception as notification_error:
+            print(f'Batch submitted, but administrator notification failed ({type(notification_error).__name__}).')
+        st.session_state.pop('own_submission_review', None)
+        st.session_state['df_master'].loc[0, 'Maximum number of files'] = default_judgment_counter_bound
+        st.session_state['batch_submitted'] = True
+        st.session_state['batch_error'] = False
+        st.session_state['error_msg'] = ''
+        st.rerun()
 
-                #st.write(df_master)
-                
-                #Add df_master to all_df_masters 
-                all_df_masters = pd.concat([all_df_masters, df_master], ignore_index=True)
-
-                #Upload all_df_masters to aws
-                aws_df_put(s3_resource, all_df_masters, 'all_df_masters.csv')
-                
-                #csv_buffer = StringIO()
-                #all_df_masters.to_csv(csv_buffer)
-                #s3_resource = boto3.resource('s3',region_name=st.secrets["aws"]["AWS_DEFAULT_REGION"], aws_access_key_id=st.secrets["aws"]["AWS_ACCESS_KEY_ID"], aws_secret_access_key=st.secrets["aws"]["AWS_SECRET_ACCESS_KEY"])
-                #s3_resource.Object('lawtodata', 'all_df_masters.csv').put(Body=csv_buffer.getvalue())
-                
-                #Send me an email to let me know
-                send_notification_email(ULTIMATE_RECIPIENT_NAME = st.session_state['df_master'].loc[0, 'Your name'], 
-                                        ULTIMATE_RECIPIENT_EMAIL = st.session_state['df_master'].loc[0, 'Your email address'], 
-                                        jurisdiction_page = st.session_state['df_master'].loc[0, 'jurisdiction_page']
-                                       )
-
-                #Change session states
-                st.session_state['df_master'].loc[0, 'Maximum number of files'] = default_judgment_counter_bound                    
-                st.session_state["batch_submitted"] = True
-                st.session_state["batch_error"] == False
-                st.session_state['error_msg'] = ''
-                
-                st.rerun()
-            
-            except Exception as e:
-
-                #Change session states
-                st.session_state['df_master'].loc[0, 'Maximum number of files'] = default_judgment_counter_bound                    
-                st.session_state["batch_submitted"] = False
-                st.session_state["batch_error"] = True
-
-                st.error(search_error_display)
-                                
-                print(traceback.format_exc())
-
-                st.session_state['error_msg'] = traceback.format_exc()
-
-                st.rerun()
 
 

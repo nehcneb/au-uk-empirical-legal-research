@@ -545,35 +545,34 @@ keys_to_carry_over = ['Your name',
 # %%
 #Save jurisdiction specific input
 def save_input(df_master):
-    
+
     #df_master = df_master.replace({np.nan: None})
-    
+
     for key in st.session_state.df_master.keys():
-    
+
         if (key not in keys_to_carry_over) and key in df_master.columns:
-            
+
             try:
-                
-                st.session_state.df_master.loc[0, key]  = df_master.loc[0, key]
-                
+
+                st.session_state.df_master.loc[0, key] = df_master.loc[0, key]
+
             except Exception as e:
-                
+
                 print(f"{key} of {type(df_master.loc[0, key])} not saved, trying to convert type of st.session_state.df_master[{key}] to 'object'.")
 
-                if isinstance(df_master.loc[0, key], list):
-                
+                try:
+
                     st.session_state.df_master[key] = st.session_state.df_master[key].astype('object')
-                    
+
                     st.session_state.df_master.at[0, key] = df_master.loc[0, key]
 
                     print(f"{key} of {type(df_master.loc[0, key])} now saved.")
 
-            except Exception as e2:
-                
-                print(f"{key} still not saved after converting type of st.session_state.df_master[{key}] to 'object'.")
+                except Exception as e2:
 
-                print(e2)
+                    print(f"{key} still not saved after converting type of st.session_state.df_master[{key}] to 'object'.")
 
+                    raise
 
 
 # %%
@@ -999,8 +998,7 @@ def convert_df_to_excel(df):
 
 # %%
 #Download entries and results
-@st.fragment
-def download_buttons(df_master, df_individual = [], saving = False, previous = False):
+def download_buttons_unfragmented(df_master, df_individual = [], saving = False, previous = False):
     #Enable the saving argument if want to allow saving of entries
     #Enable the previous argument if want to allow saving of last produced results
     #Default df_individual is empty to ensure no buttons for downloading data is shown
@@ -1116,6 +1114,10 @@ def download_buttons(df_master, df_individual = [], saving = False, previous = F
     if ((not saving) and (len(df_individual) == 0)):
         
         st.error('Sorry, no data was produced. Please return to the previous page, check your search terms and try again.')
+
+@st.fragment
+def download_buttons(df_master, df_individual = [], saving = False, previous = False):
+    return download_buttons_unfragmented(df_master, df_individual, saving, previous)
 
 
 
@@ -1282,21 +1284,31 @@ def uploaded_file_to_df(uploaded_file):
 
 def report_error(error_msg, jurisdiction_page, df_master):
 
-    #Send me an email to let me know
-    report_error_email(ULTIMATE_RECIPIENT_NAME = df_master.loc[0, 'Your name'], 
+    try:
+
+        #Send me an email to let me know
+        report_error_email(ULTIMATE_RECIPIENT_NAME = df_master.loc[0, 'Your name'],
                             ULTIMATE_RECIPIENT_EMAIL = df_master.loc[0, 'Your email address'],
                        jurisdiction_page = jurisdiction_page,
-                       df_master = df_master, 
+                       df_master = df_master,
                        error_msg = error_msg
                         )
 
-    st.success("Thank you for reporting the error. We will look at your report as soon as possible.")
-    
-    #Clear any error
-    error_msg_to_return = ''
-    
-    return error_msg_to_return
+        st.success("Thank you for reporting the error. We will look at your report as soon as possible.")
 
+        #Clear any error
+        error_msg_to_return = ''
+
+    except Exception as e:
+
+        print(f"Failed to send error report: {type(e).__name__}")
+
+        st.error("Sorry, your error report could not be sent. Please try again.")
+
+        #Retain the error so that the user can try again
+        error_msg_to_return = error_msg
+
+    return error_msg_to_return
 
 
 # %% [markdown]
@@ -1374,40 +1386,170 @@ def get_aws_s3():
 #Function for getting df from aws
 def aws_df_get(s3_resource, df_name):
 #df_name is a string of the file name of the relevant df to get from aws, WITH the extension (ie csv)
-#Returns the relevant df as Pandas object if found, or an empty Pandas object if not found or other error
+#Returns the relevant df as Pandas object if found, or an empty Pandas object only if not found
 
     try:
 
         #s3_resource = get_aws_s3()
-        
+
         #Get relevant df from aws
         obj = s3_resource.Object('lawtodata', df_name).get()
-        body = obj['Body'].read()
+        body = obj['Body']
 
-        df = pd.read_csv(BytesIO(body), index_col=0)
-        
-        print(f"Sucessfully loaded {df_name} from aws.")
+        try:
+            df = pd.read_csv(BytesIO(body.read()), index_col=0)
+        finally:
+            body.close()
 
-    except Exception as e:
+        print(f"Successfully loaded {df_name} from aws.")
 
-        print(f"Failed to load {df_name} from aws due to error: {e}.")
+        return df
 
-        df = pd.DataFrame([])
-        
-    return df
+    except ClientError as e:
 
+        if e.response['Error']['Code'] in ['NoSuchKey', '404', 'NotFound']:
+
+            print(f"{df_name} does not exist on aws.")
+
+            return pd.DataFrame([])
+
+        #Do not mistake permissions or other AWS failures for missing files
+        raise
 
 
 # %%
+#Set to True after migrating ALL writers of all_df_masters.csv to atomic S3 updates.
+#While False, legacy callers still work, but unconditional master writes are unsafe.
+require_atomic_master_writes = True
+
 #Function for uploading df to aws
 def aws_df_put(s3_resource, df, df_name):
 #df is the Pandas object
 #df_name is a string of the file name of the relevant df to upload to aws, WITH the extension (ie csv)
 
+    #Prevent unconditional overwrites of the master batch records once enabled
+    if df_name == 'all_df_masters.csv':
+
+        if require_atomic_master_writes:
+            raise RuntimeError('Use an atomic S3 update function to modify all_df_masters.csv.')
+
+        print('WARNING: Unconditional write to all_df_masters.csv. Migrate this caller to atomic S3 updates.')
+
     csv_buffer = StringIO()
     df.to_csv(csv_buffer)
     s3_resource.Object('lawtodata', df_name).put(Body=csv_buffer.getvalue())
-    
+
+#Shared conditional read/modify/write helpers for batch records.
+#The worker uses the same lock object and owner/ETag protocol.
+import json
+from contextlib import contextmanager
+from uuid import uuid4
+from time import sleep
+from random import uniform
+from datetime import timezone
+
+
+def batch_s3_conflict(error):
+    return (error.response.get('ResponseMetadata', {}).get('HTTPStatusCode') in (409, 412)
+            or error.response.get('Error', {}).get('Code') in ('ConditionalRequestConflict', 'PreconditionFailed'))
+
+
+def batch_s3_missing(error):
+    return error.response.get('Error', {}).get('Code') in ('NoSuchKey', '404', 'NotFound')
+
+
+def batch_s3_read(s3_resource, key):
+    response = s3_resource.Object('lawtodata', key).get()
+    body = response['Body']
+    try:
+        return body.read(), response['ETag']
+    finally:
+        body.close()
+
+
+def read_batch_master(s3_resource, allow_missing=False):
+    try:
+        raw, etag = batch_s3_read(s3_resource, 'all_df_masters.csv')
+    except ClientError as error:
+        if allow_missing and batch_s3_missing(error):
+            return pd.DataFrame(), None
+        raise
+    #Do not coerce credentials, identifiers or literal strings such as NA.
+    return pd.read_csv(BytesIO(raw), index_col=0, dtype=str, keep_default_na=False), etag
+
+
+def modify_batch_master(s3_resource, change, allow_missing=False, max_attempts=8):
+    #change must be a pure in-memory mutation returning the new DataFrame.
+    #It may be called repeatedly; never perform API calls or send emails in it.
+    obj = s3_resource.Object('lawtodata', 'all_df_masters.csv')
+    for attempt in range(max_attempts):
+        current, etag = read_batch_master(s3_resource, allow_missing=allow_missing)
+        updated = change(current)
+        condition = {'IfNoneMatch': '*'} if etag is None else {'IfMatch': etag}
+        try:
+            obj.put(Body=updated.to_csv().encode('utf-8'), **condition)
+            return updated
+        except ClientError as error:
+            if not batch_s3_conflict(error) or attempt == max_attempts - 1:
+                raise
+            sleep(min(0.1 * 2**attempt, 2) + uniform(0, 0.1))
+
+
+def claim_own_submission(s3_resource, row):
+    submission_id = str(row.loc[0, 'submission_id'])
+    def change(df):
+        if 'submission_id' in df and df['submission_id'].eq(submission_id).any():
+            #Do not allow a second execution to submit an already claimed request.
+            raise RuntimeError('Submission already exists; manual review required.')
+        return pd.concat([df, row], ignore_index=True)
+    return modify_batch_master(s3_resource, change, allow_missing=True)
+
+
+def update_own_submission(s3_resource, submission_id, **fields):
+    def change(df):
+        matches = df.index[df['submission_id'].eq(submission_id)]
+        if len(matches) != 1 or df.at[matches[0], 'status'] not in ('submitting', 'submission_review'):
+            raise RuntimeError('Submission missing, duplicated or no longer claimed.')
+        for col, value in fields.items():
+            if col not in df:
+                df[col] = ''
+            df.at[matches[0], col] = '' if value is None else str(value)
+        return df
+    return modify_batch_master(s3_resource, change)
+
+
+@contextmanager
+def batch_worker_lock(s3_resource):
+    #Compatible with BATCH_GET.worker_lock; never steal a lock automatically.
+    key = 'batch_get_worker.lock'
+    obj = s3_resource.Object('lawtodata', key)
+    owner = str(uuid4())
+    payload = json.dumps({'owner': owner, 'started_at': datetime.now(timezone.utc).isoformat()}).encode()
+    try:
+        raw, etag = batch_s3_read(s3_resource, key)
+    except ClientError as error:
+        if not batch_s3_missing(error):
+            raise
+        condition = {'IfNoneMatch': '*'}
+    else:
+        if json.loads(raw).get('owner'):
+            yield False
+            return
+        condition = {'IfMatch': etag}
+    try:
+        obj.put(Body=payload, **condition)
+    except ClientError as error:
+        if not batch_s3_conflict(error):
+            raise
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        raw, etag = batch_s3_read(s3_resource, key)
+        if json.loads(raw).get('owner') == owner:
+            obj.put(Body=b'{"owner": null}', IfMatch=etag)
+
 
 
 # %%
@@ -1549,6 +1691,7 @@ def send_notification_email(ULTIMATE_RECIPIENT_NAME, ULTIMATE_RECIPIENT_EMAIL, j
     # Display an error if something goes wrong.	
     except ClientError as e:
         print(e.response['Error']['Message'])
+        raise
     #else:
         #print("Email sent! Message ID:"),
         #print(response['MessageId'])
@@ -1623,6 +1766,7 @@ def report_error_email(ULTIMATE_RECIPIENT_NAME, ULTIMATE_RECIPIENT_EMAIL, jurisd
     # Display an error if something goes wrong.	
     except ClientError as e:
         print(e.response['Error']['Message'])
+        raise
     #else:
         #print("Email sent! Message ID:"),
         #print(response['MessageId'])

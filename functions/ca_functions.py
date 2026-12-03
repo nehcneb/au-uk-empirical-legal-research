@@ -1144,7 +1144,7 @@ from functions.gpt_functions import basic_model#, flagship_model#, role_content
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def ca_run(df_master):
     df_master = df_master.fillna('')
 
@@ -1229,7 +1229,7 @@ def ca_run(df_master):
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def ca_batch(df_master):
     df_master = df_master.fillna('')
 

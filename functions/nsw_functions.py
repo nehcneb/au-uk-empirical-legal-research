@@ -433,8 +433,14 @@ class nsw_search_tool:
                             case_info.update({'judgment': ''})
                             
                             if int(float(self.include_metadata)) > 0:
-                                
-                                case.fetch()
+
+                                try:
+
+                                    case.fetch()
+
+                                except Exception as e:
+
+                                    print(f'{case_info["title"]}: metadata scraping error: {type(e).__name__}: {e}')
 
                                 pause.seconds(np.random.randint(scraper_pause_mean - 5, scraper_pause_mean + 5))
                                 
@@ -457,12 +463,12 @@ class nsw_search_tool:
     
                             print(f"{case_info['title']} got judgment from NSW Caselaw directly.")
                             
-                        except:
-                            
-                            case_info.update({'judgment': ''})
-                            
-                            print(f'{case_info["title"]}: judgment text scraping error.')
+                        except Exception as e:
 
+                            case_info.update({'judgment': ''})
+
+                            print(f'{case_info["title"]}: judgment text scraping error: {type(e).__name__}: {e}')
+                            
                         #Add case_info to self.case_infos_w_judgments
                         self.case_infos_w_judgments.append(case_info)
                         
@@ -657,7 +663,7 @@ def nsw_tidying_up_pre_gpt(df_master, df_individual):
 # %%
 #Download from Caselaw NSW if can't find judgment in OALC
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def nsw_run(df_master):
     
     df_master = df_master.fillna('')
@@ -734,7 +740,7 @@ def nsw_run(df_master):
 # %%
 #For batch mode
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def nsw_batch(df_master):
 
     df_master = df_master.fillna('')

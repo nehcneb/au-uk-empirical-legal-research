@@ -630,7 +630,7 @@ from functions.gpt_functions import basic_model#, flagship_model#, role_content
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def kr_run(df_master):
     df_master = df_master.fillna('')
 

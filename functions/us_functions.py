@@ -1737,7 +1737,7 @@ from functions.gpt_functions import gpt_get_custom_id, gpt_batch_input_id_line, 
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def us_run(df_master):
     df_master = df_master.fillna('')
 
@@ -1869,7 +1869,7 @@ def us_run(df_master):
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def us_batch(df_master):
     df_master = df_master.fillna('')
 

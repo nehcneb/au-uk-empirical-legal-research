@@ -1114,7 +1114,7 @@ The JSON given to you is in English or Chinese or both. Please answer questions 
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def hk_run(df_master):
     df_master = df_master.fillna('')
 
@@ -1203,7 +1203,7 @@ def hk_run(df_master):
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def hk_batch(df_master):
     df_master = df_master.fillna('')
 

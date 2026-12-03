@@ -1027,7 +1027,7 @@ def uk_search_url(df_master):
 #Obtain parameters
 #NOT IN USE
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def uk_run_old(df_master):
     df_master = df_master.fillna('')
 
@@ -1143,7 +1143,7 @@ from functions.gpt_functions import basic_model#, flagship_model#, role_content
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def uk_run(df_master):
     df_master = df_master.fillna('')
 

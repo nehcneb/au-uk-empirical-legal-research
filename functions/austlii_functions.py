@@ -945,7 +945,7 @@ from functions.gpt_functions import basic_model#, flagship_model
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def austlii_run(df_master):
     df_master = df_master.fillna('')
 

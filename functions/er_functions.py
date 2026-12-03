@@ -299,7 +299,7 @@ The "judgment" field of the JSON given to you sometimes contains judgments for m
 # %%
 #Obtain parameters
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def er_run(df_master):
     df_master = df_master.fillna('')
 
@@ -469,7 +469,7 @@ def er_meta_judgment_dict_b64(case_link_pair):
 # %%
 #For vision
 
-@st.cache_data(show_spinner = False, ttl=600)
+#@st.cache_data(show_spinner = False, ttl=600)
 def er_run_b64(df_master):
 
     df_master = df_master.fillna('')
