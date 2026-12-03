@@ -178,7 +178,7 @@ def oalc_filter(dataset,
 
         print(f'Failed to get a json from OLAC due to error: {e}')
 
-        print(f"OLAC response.text == {response.text}")
+        #print(f"OLAC response.text == {response.text}")
         
         return {}
         
@@ -250,7 +250,10 @@ def get_judgment_from_oalc(mnc_list):
                              length = len(mnc_list))
             
                 #print(data)
-                                
+                if 'error' in data:
+                
+                    raise RuntimeError(data['error'])
+                
                 for case in data['rows']:
                     citation = case['row']['citation']
                     mnc = split_title_mnc(citation)[1]
@@ -260,7 +263,7 @@ def get_judgment_from_oalc(mnc_list):
 
                 print(f"Got up to {len(data['rows'])} cases from OALC after {try_counter} try.")
 
-                try_counter += try_max
+                break
             
             except Exception as e:
                 
@@ -268,12 +271,12 @@ def get_judgment_from_oalc(mnc_list):
 
                 print(f"data == {data}")
 
-                try_counter += 1
-
                 if try_counter < try_max:
 
                     pause.seconds(15)
 
+                try_counter += 1
+        
         #Remove any blank or very short judgments
         mncs_to_pop = []
 

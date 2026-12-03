@@ -192,7 +192,7 @@ if 'gpt_api_key' not in st.session_state:
 # %%
 #Obtain parameters
 
-@st.cache_data
+#@st.cache_data
 def scta_run(df_master):
     df_master = df_master.fillna('')
 
